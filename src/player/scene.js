@@ -432,6 +432,7 @@
         effects: [],
       });
       layer.basePass = await this.buildPass(pass, {}, { base: true });
+      if (window.__flipScreenModel !== false) layer.basePass.flipV = true; // screen quads: v = 0 at the top (WE)
       layer.modelPath = String(obj.model);
       this.registerNode(layer, obj);
       layer.originalOrigin = layer.origin.slice();
@@ -538,7 +539,276 @@
       return result;
     }
 
-    fbo(w, h) {
+    // ---------------------------------------------------------------- 3D scenes
+    async setup3D(scene) {
+      const V = this.V;
+      const g = scene.general || {};
+      const cam = scene.camera || {};
+      this.is3D = true;
+      this.models = [];
+      this.lights3 = [];
+      this.ambient3 = V.vec(g.ambientcolor, 3, [0, 0, 0]);
+      this.skylight3 = V.vec(g.skylightcolor, 3, [0, 0, 0]);
+      const base = { eye: V.vec(cam.eye, 3, [0, 0, 1]), center: V.vec(cam.center, 3, [0, 0, 0]), up: V.vec(cam.up, 3, [0, 1, 0]), zoom: 1 };
+      const paths = [];
+      for (const p of Array.isArray(cam.paths) ? cam.paths : []) {
+        const js = await this.fetchJson(String(p));
+        for (const path of (js && js.paths) || []) {
+          const tr = (path.transforms || []).map((t) => ({
+            t: Number(t.timestamp) || 0, eye: V.vec(t.eye, 3, base.eye), center: V.vec(t.center, 3, base.center), up: V.vec(t.up, 3, base.up), zoom: V.num(t.zoom, 1),
+          })).sort((a, b) => a.t - b.t);
+          if (tr.length) paths.push({ duration: Math.max(0.001, Number(path.duration) || tr[tr.length - 1].t || 1), tr });
+        }
+      }
+      this.cam3 = { fov: V.num(g.fov, 50), near: Math.max(0.0001, V.num(g.nearz, 0.01)), far: V.num(g.farz, 10000), base, paths };
+    }
+
+    addLight(obj) {
+      const V = this.V;
+      const node = this.baseLayer(obj, 'light');
+      node.lightColor = V.vec(obj.color, 3, [1, 1, 1]);
+      node.intensity = V.num(obj.intensity, 1);
+      node.radius = V.num(obj.radius, 10);
+      this.registerNode(node, obj);
+      this.lights3.push(node);
+    }
+
+    /** Camera pose at time t: cycles through the scene's camera paths (eased between keyframes). */
+    updateCamera3D(time) {
+      const c = this.cam3;
+      let pose = c.base;
+      if (c.paths.length) {
+        const total = c.paths.reduce((a, p) => a + p.duration, 0);
+        let t = time % total;
+        let path = c.paths[0];
+        for (const p of c.paths) { if (t <= p.duration) { path = p; break; } t -= p.duration; }
+        const tr = path.tr;
+        if (tr.length === 1 || t <= tr[0].t) pose = tr[0];
+        else if (t >= tr[tr.length - 1].t) pose = tr[tr.length - 1];
+        else {
+          let i = 0; while (i < tr.length - 2 && t > tr[i + 1].t) i++;
+          const a = tr[i]; const b = tr[i + 1];
+          let k = (t - a.t) / ((b.t - a.t) || 1); k = k * k * (3 - 2 * k);
+          const mix = (x, y) => x.map((v, j) => v + (y[j] - v) * k);
+          pose = { eye: mix(a.eye, b.eye), center: mix(a.center, b.center), up: mix(a.up, b.up), zoom: a.zoom + (b.zoom - a.zoom) * k };
+        }
+      }
+      const M = window.WeSceneExtras.Mat4;
+      const aspect = this.canvas.width / Math.max(1, this.canvas.height);
+      const fov = (c.fov / Math.max(0.05, pose.zoom || 1)) * Math.PI / 180;
+      this.view3 = M.lookAt(pose.eye, pose.center, pose.up);
+      this.proj3 = M.perspective(fov, aspect, c.near, c.far);
+      this.viewProj3 = M.mul(this.proj3, this.view3);
+      this.eye3 = pose.eye;
+      const f = M.norm(M.sub(pose.center, pose.eye));
+      const r = M.norm(M.cross(f, pose.up));
+      this.viewRight3 = r; this.viewUp3 = M.cross(r, f);
+    }
+
+    modelMatrix(l) {
+      const M = window.WeSceneExtras.Mat4;
+      let m = M.trs(l.origin, l.angles, l.scale);
+      const p = l.parentId != null && this.nodes ? this.nodes.get(String(l.parentId)) : null;
+      if (p && p !== l && !l.noPropagation) m = M.mul(this.modelMatrix(p), m);
+      return m;
+    }
+
+    async addModel(obj) {
+      const gl = this.gl;
+      const buf = await this.fetchBuf(String(obj.model));
+      const model = buf && window.WeSceneExtras.Model3D.parse(buf);
+      if (!model) throw new Error('modelo 3D não reconhecido');
+      const layer = this.baseLayer(obj, 'model');
+      layer.size = [1, 1];
+      layer.meshes = [];
+      for (const mesh of model.meshes) {
+        const mat = await this.fetchJson(mesh.material);
+        const pass = mat && mat.passes && mat.passes[0];
+        if (!pass || !pass.shader) continue;
+        let bp;
+        try { bp = await this.buildPass(pass, {}, { base: true }); } catch (err) { warn('material 3D', pass.shader, String(err.message).slice(0, 200)); continue; }
+        if (this.opts.compileOnly) continue;
+        const prog = bp.program;
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const vb = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+        gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
+        const L = model.layout; const st = model.stride;
+        const attr = (name, size, off) => { const loc = gl.getAttribLocation(prog, name); if (loc >= 0 && off != null) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, st, off); } };
+        attr('a_Position', 3, L.position);
+        attr('a_Normal', 3, L.normal);
+        attr('a_Tangent4', 4, L.tangent);
+        attr('a_Color', 4, L.color);
+        if (L.uv != null) { attr('a_TexCoord', 2, L.uv); attr('a_TexCoordVec4', 2, L.uv); }
+        if (L.uv4 != null) { attr('a_TexCoordVec4', 4, L.uv4); attr('a_TexCoord', 2, L.uv4); }
+        const ib = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+        gl.bindVertexArray(this.vao);
+        const lower = (v, d) => String(v == null ? d : v).toLowerCase();
+        const reflective = (bp.textures || []).some((t) => typeof t === 'string' && /^_rt_reflection/i.test(t));
+        if (reflective) this.needsReflection3 = true;
+        layer.meshes.push({
+          reflective,
+          pass: bp, vao, count: mesh.indices.length, type: mesh.indices instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+          depthTest: lower(pass.depthtest, 'enabled') !== 'disabled', depthWrite: lower(pass.depthwrite, 'enabled') !== 'disabled',
+          cull: lower(pass.cullmode, 'normal'), blending: lower(pass.blending, 'normal'),
+        });
+      }
+      layer.modelPath = String(obj.model);
+      this.registerNode(layer, obj);
+      layer.originalOrigin = layer.origin.slice();
+      this.layers.push(layer);
+      this.attachScripts(layer, obj);
+      this.animated = true;
+    }
+
+    /** All visible models: opaque ones in scene order, then translucent ones sorted back to front. */
+    drawModels3D(time) {
+      const ls = this.layers.filter((l) => l.kind === 'model' && !l.destroyed && this.shown(l) && !(window.__luminaSkip && window.__luminaSkip(l)));
+      if (this.needsReflection3) this.renderReflection3D(ls, time);
+      for (const l of ls) this.drawModel(l, time, 'opaque');
+      const eye = this.eye3 || [0, 0, 0];
+      const far = ls.map((l) => { const m = this.modelMatrix(l); return { l, d: Math.hypot(m[12] - eye[0], m[13] - eye[1], m[14] - eye[2]) }; }).sort((a, b) => b.d - a.d);
+      for (const { l } of far) this.drawModel(l, time, 'translucent');
+    }
+
+    /** _rt_Reflection: the opaque scene seen through a camera mirrored about the floor (y = 0). */
+    renderReflection3D(ls, time) {
+      const gl = this.gl;
+      const M = window.WeSceneExtras.Mat4;
+      const w = this.canvas.width; const h = this.canvas.height;
+      if (!this.reflFbo || this.reflFbo.w !== w || this.reflFbo.h !== h) { this.freeFbo(this.reflFbo); this.reflFbo = this.fbo(w, h, true); }
+      const saved = { vp: this.viewProj3, view: this.view3, eye: this.eye3 };
+      const mirror = new Float32Array([1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      this.view3 = M.mul(saved.view, mirror);
+      // Oblique near plane = the floor (y = 0), so geometry below it never covers the reflection.
+      const vinv = M.invert(this.view3);
+      const pw = [0, 1, 0, -0.001];
+      const C = [0, 1, 2, 3].map((i) => vinv[i * 4] * pw[0] + vinv[i * 4 + 1] * pw[1] + vinv[i * 4 + 2] * pw[2] + vinv[i * 4 + 3] * pw[3]);
+      const P = this.proj3.slice();
+      const pinv = M.invert(P);
+      const q = M.transform(pinv, [Math.sign(C[0]), Math.sign(C[1]), 1, 1]);
+      const dq = C[0] * q[0] + C[1] * q[1] + C[2] * q[2] + C[3] * q[3];
+      if (Math.abs(dq) > 1e-9) {
+        const c = C.map((x) => (x * 2) / dq);
+        P[2] = c[0] - P[3]; P[6] = c[1] - P[7]; P[10] = c[2] - P[11]; P[14] = c[3] - P[15];
+      }
+      this.viewProj3 = M.mul(P, this.view3);
+      this.eye3 = [saved.eye[0], -saved.eye[1], saved.eye[2]];
+      this.target(this.reflFbo);
+      gl.clearColor(this.clear[0], this.clear[1], this.clear[2], 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      this.reflecting3 = true;
+      for (const l of ls) this.drawModel(l, time, 'opaque');
+      this.reflecting3 = false;
+      this.viewProj3 = saved.vp; this.view3 = saved.view; this.eye3 = saved.eye;
+      this.target(this.sceneFbo);
+    }
+
+    drawModel(l, time, which) {
+      const gl = this.gl;
+      if (!this.viewProj3 || !l.meshes) return;
+      const meshes = l.meshes.filter((m) => (!which || ((m.blending === 'normal' || m.blending === 'opaque') === (which === 'opaque'))) && !(this.reflecting3 && m.reflective));
+      if (!meshes.length) return;
+      const M = window.WeSceneExtras.Mat4;
+      const model = this.modelMatrix(l);
+      const mvp = M.mul(this.viewProj3, model);
+      const inv = M.invert(model);
+      const lights = this.lights3.filter((n) => this.shown(n)).slice(0, 4);
+      const lp = new Float32Array(12); const lc = new Float32Array(16);
+      lights.forEach((n, i) => {
+        const w = this.modelMatrix(n);
+        lp.set([w[12], w[13], w[14]], i * 3);
+        lc.set([n.lightColor[0] * n.intensity, n.lightColor[1] * n.intensity, n.lightColor[2] * n.intensity, n.radius], i * 4);
+      });
+      const d = new Date();
+      for (const m of meshes) {
+        const pass = m.pass; const prog = pass.program;
+        gl.useProgram(prog);
+        if (!prog.__u3) {
+          prog.__u3 = [];
+          const nU = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+          for (let i = 0; i < nU; i++) { const info = gl.getActiveUniform(prog, i); prog.__u3.push({ info, name: info.name.replace(/\[0\]$/, ''), loc: gl.getUniformLocation(prog, info.name) }); }
+        }
+        for (const { info, name, loc } of prog.__u3) {
+          let v;
+          const tm = /^g_Texture(\d+)(Resolution|MipMapInfo)?$/.exec(name);
+          if (tm && !tm[2]) {
+            const slot = Number(tm[1]);
+            let t = pass.textures[slot];
+            if (typeof t === 'string') t = /^_rt_fullframebuffer/i.test(t) && this.sceneCopy ? this.sceneCopy : /^_rt_reflection/i.test(t) ? this.reflFbo : null;
+            gl.activeTexture(gl.TEXTURE0 + slot);
+            gl.bindTexture(gl.TEXTURE_2D, t && t.tex ? t.tex : this.white);
+            gl.uniform1i(loc, slot);
+            continue;
+          }
+          if (tm && tm[2] === 'Resolution') { const t = pass.textures[Number(tm[1])]; v = t && t.tex ? [t.tw || t.w, t.th || t.h, t.iw || t.w, t.ih || t.h] : [1, 1, 1, 1]; }
+          else if (tm) v = [0];
+          else if (name === 'g_ModelMatrix') v = info.type === gl.FLOAT_MAT3 ? M.mat3(model) : model;
+          else if (name === 'g_ModelMatrixInverse') v = info.type === gl.FLOAT_MAT3 ? M.mat3(inv) : inv;
+          else if (name === 'g_ViewProjectionMatrix') v = this.viewProj3;
+          else if (name === 'g_ModelViewProjectionMatrix') v = mvp;
+          else if (name === 'g_ViewMatrix') v = this.view3;
+          else if (name === 'g_ProjectionMatrix') v = this.proj3;
+          else if (name === 'g_EyePosition') v = this.eye3;
+          else if (name === 'g_ViewRight') v = this.viewRight3;
+          else if (name === 'g_ViewUp') v = this.viewUp3;
+          else if (name === 'g_LightsPosition') v = lp;
+          else if (name === 'g_LightsColorRadius') v = lc;
+          else if (name === 'g_LightAmbientColor') v = this.ambient3;
+          else if (name === 'g_LightSkylightColor') v = this.skylight3;
+          else if (name === 'g_Time') v = [time];
+          else if (name === 'g_Daytime') v = [(d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400];
+          else if (name === 'g_TexelSize') v = [1 / this.canvas.width, 1 / this.canvas.height];
+          else if (name === 'g_TexelSizeHalf') v = [0.5 / this.canvas.width, 0.5 / this.canvas.height];
+          else if (name === 'g_Screen') v = [this.canvas.width, this.canvas.height, this.canvas.width / this.canvas.height];
+          else if (/^g_AudioSpectrum(16|32|64)(Left|Right)$/.test(name)) { const mm = /(\d+)(Left|Right)/.exec(name); v = this.audio[mm[1]][mm[2] === 'Left' ? 0 : 1]; }
+          else if (pass.values[name]) v = pass.values[name];
+          else if (name.endsWith('_vs') && pass.values[name.slice(0, -3)]) v = pass.values[name.slice(0, -3)];
+          else if (name === 'g_Color4') v = [l.color[0], l.color[1], l.color[2], l.alpha];
+          else if (name === 'g_Color') v = l.color;
+          else if (name === 'g_Alpha') v = [l.alpha];
+          else if (name === 'g_Brightness') v = [l.brightness];
+          else if (/Matrix/.test(name)) v = info.type === gl.FLOAT_MAT3 ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+          else continue;
+          this.setUniform3(loc, info, v);
+        }
+        if (m.depthTest) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        // Translucent surfaces are depth-tested but never occlude what is drawn after them.
+        gl.depthMask(m.depthWrite && (m.blending === 'normal' || m.blending === 'opaque'));
+        // Face culling stays off until the winding convention is confirmed (depth testing hides back faces).
+        if (m.cull === 'nocull' || !this.frontFace3) gl.disable(gl.CULL_FACE); else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(this.frontFace3); }
+        if (m.blending === 'translucent') { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); }
+        else if (m.blending === 'additive') { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); }
+        else gl.disable(gl.BLEND);
+        gl.bindVertexArray(m.vao);
+        gl.drawElements(gl.TRIANGLES, m.count, m.type, 0);
+      }
+      gl.bindVertexArray(this.vao);
+      gl.disable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+
+    /** setUniform plus vector/matrix arrays (light lists, spectra). */
+    setUniform3(loc, info, v) {
+      const gl = this.gl;
+      if (info.size > 1) {
+        const a = v instanceof Float32Array ? v : new Float32Array(v);
+        switch (info.type) {
+          case gl.FLOAT: gl.uniform1fv(loc, a); return;
+          case gl.FLOAT_VEC2: gl.uniform2fv(loc, a); return;
+          case gl.FLOAT_VEC3: gl.uniform3fv(loc, a); return;
+          case gl.FLOAT_VEC4: gl.uniform4fv(loc, a); return;
+          default: break;
+        }
+      }
+      this.setUniform(loc, info, Array.from(v));
+    }
+
+    fbo(w, h, depth = false) {
       const gl = this.gl;
       w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
       const tex = this.newTex(true);
@@ -546,14 +816,22 @@
       const fb = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      let rb = null;
+      if (depth) {
+        rb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { fb, tex, w, h, tw: w, th: h, iw: w, ih: h, uvW: 1, uvH: 1 };
+      return { fb, tex, rb, w, h, tw: w, th: h, iw: w, ih: h, uvW: 1, uvH: 1 };
     }
 
     freeFbo(f) {
       if (!f) return;
       this.gl.deleteFramebuffer(f.fb);
       this.gl.deleteTexture(f.tex);
+      if (f.rb) this.gl.deleteRenderbuffer(f.rb);
     }
 
     // ---------------------------------------------------------------- effect programs
@@ -636,15 +914,16 @@
       this.particleSystems = [];
       // 3D scenes (models, lights, perspective camera) can't be drawn faithfully by this 2D renderer;
       // failing here makes the player show the wallpaper's own preview instead of a broken frame.
-      if (scene.general && scene.general.orthogonalprojection === null) throw new Error('cena 3D');
       // Screen-space models (a quad whose vertex shader ignores the model/camera matrices, like the
-      // "bgfade" backgrounds of older default scenes) are plain 2D backgrounds; any other model is 3D.
+      // "bgfade" backgrounds of older default scenes) are plain 2D backgrounds; any other model makes
+      // this a 3D scene (perspective camera, lights, depth buffer).
       const screenModels = new Map();
+      let has3D = !!(scene.general && scene.general.orthogonalprojection === null);
       for (const o of (scene.objects || []).filter((x) => x.model)) {
         const mp = await this.screenModelPass(String(o.model)).catch(() => null);
-        if (!mp) throw new Error('cena 3D');
-        screenModels.set(o, mp);
+        if (mp) screenModels.set(o, mp); else has3D = true;
       }
+      if (has3D) await this.setup3D(scene);
       const g = scene.general || {};
       const V = this.V;
       const ortho = g.orthogonalprojection;
@@ -686,7 +965,9 @@
           else if (obj.particle) await this.addParticles(obj);
           else if (obj.text) await this.addText(obj);
           else if (obj.model && screenModels.has(obj)) await this.addScreenModel(obj, screenModels.get(obj));
+          else if (obj.model && this.is3D) await this.addModel(obj);
           else if (obj.model) this.stats.skipped.push('modelos 3D');
+          else if (obj.light && this.is3D) this.addLight(obj);
           else if (obj.origin !== undefined || obj.scale !== undefined) {
             // Group nodes can carry scripts too (e.g. a dock's "enabled" flag, scripted origins).
             const node = this.baseLayer(obj, 'group');
@@ -749,11 +1030,14 @@
         // Instanced models (e.g. launcher icons) carry their own texture in obj.instance.
         const instTex = obj.instance && Array.isArray(obj.instance.textures) ? obj.instance.textures[0] : null;
         const texName = instTex || (pass.textures || [])[0];
-        if (!texName || /^_rt_/i.test(texName)) throw new Error('camada sem textura própria');
-        tex = await this.texture(texName);
-        if (!tex) throw new Error('textura indisponível');
+        if ((!texName || /^_rt_/i.test(texName)) && model.fullscreen) tex = this.whiteTex; // screen shader reads the frame
+        else {
+          if (!texName || /^_rt_/i.test(texName)) throw new Error('camada sem textura própria');
+          tex = await this.texture(texName);
+          if (!tex) throw new Error('textura indisponível');
+        }
         // Puppet warp: the texture is an atlas of parts that the MDL mesh puts back together.
-        if (model.puppet && !this.opts.compileOnly) {
+        if (tex !== this.whiteTex && model.puppet && !this.opts.compileOnly) {
           try { puppet = await this.createPuppet(String(model.puppet), tex, obj.animationlayers); if (puppet) tex = puppet.tex; } catch (err) { warn('puppet', String(err.message).slice(0, 160)); }
         }
       } else if (kind === 'solidlayer') {
@@ -763,7 +1047,7 @@
       const sizeDef = model.width && model.height ? [Number(model.width), Number(model.height)] : tex ? [tex.iw || tex.w, tex.ih || tex.h] : [this.sceneW, this.sceneH];
       let size = V.vec(obj.size, 2, sizeDef);
       if (!size[0] || !size[1]) size = sizeDef;
-      if (kind === 'fullscreenlayer' || kind === 'projectlayer') size = [this.sceneW, this.sceneH];
+      if (kind === 'fullscreenlayer' || kind === 'projectlayer' || model.fullscreen) size = [this.sceneW, this.sceneH];
 
       const layer = {
         name: obj.name,
@@ -781,7 +1065,7 @@
         blending: String(pass.blending || 'translucent').toLowerCase(),
         effects: [],
       };
-      if (kind === 'fullscreenlayer' || kind === 'projectlayer') layer.origin = [this.sceneW / 2, this.sceneH / 2, 0];
+      if (kind === 'fullscreenlayer' || kind === 'projectlayer' || model.fullscreen) layer.origin = [this.sceneW / 2, this.sceneH / 2, 0];
       if (kind !== 'image' && kind !== 'solidlayer') this.needsSceneCopy = true;
 
       for (const eff of obj.effects || []) {
@@ -1030,7 +1314,9 @@
       const V = this.V;
       const ann = await this.annotationsFor(mp.shader);
       // Combos: shader defaults < material < instance; texture-driven combos (e.g. MASK).
-      const defines = { ...ann.combos, ...(mp.combos || {}), ...(ip.combos || {}) };
+      // Combo names are case-insensitive in WE (materials often write "paintwork" for PAINTWORK).
+      const upper = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k.toUpperCase(), v]));
+      const defines = { ...upper(ann.combos), ...upper(mp.combos), ...upper(ip.combos) };
       const texNames = [];
       for (let slot = 0; slot < 8; slot++) {
         const uname = `g_Texture${slot}`;
@@ -1038,7 +1324,8 @@
         const explicit = (ip.textures && ip.textures[slot]) || (mp.textures && mp.textures[slot]) || null;
         texNames[slot] = explicit || (meta && meta.default) || null;
         if (meta && meta.combo) {
-          if (!(meta.combo in (ip.combos || {})) && !(meta.combo in (mp.combos || {}))) defines[meta.combo] = explicit ? 1 : 0;
+          const cn = String(meta.combo).toUpperCase();
+          if (!(cn in upper(ip.combos)) && !(cn in upper(mp.combos))) defines[cn] = explicit ? 1 : 0;
         }
       }
       for (const k of Object.keys(defines)) defines[k] = Number(V.resolve(defines[k])) || 0;
@@ -1112,7 +1399,7 @@
       this.canvas.height = h;
       this.freeFbo(this.sceneFbo);
       this.freeFbo(this.sceneCopy);
-      this.sceneFbo = this.fbo(w, h);
+      this.sceneFbo = this.fbo(w, h, !!this.is3D);
       this.sceneCopy = this.needsSceneCopy ? this.fbo(w, h) : null;
       // Cover-fit the scene into the screen (like WE's default).
       const s = Math.max(w / this.sceneW, h / this.sceneH);
@@ -1221,6 +1508,7 @@
       const ps = l.ps;
       if (!ps || !ps.particles.length) return;
       if (l.customPass) { this.drawParticlesCustom(l); return; }
+      if (this.is3D && this.viewProj3) { this.drawParticles3D(l); return; }
       const gl = this.gl;
       if (!this.pProg) this.initParticleGl();
       const n = ps.particles.length;
@@ -1324,6 +1612,69 @@
       gl.bindVertexArray(this.vao);
     }
 
+    /** Sprite particles in a 3D scene: world-space billboards projected by the scene camera. */
+    drawParticles3D(l) {
+      const ps = l.ps;
+      const gl = this.gl;
+      if (!this.pProg) this.initParticleGl();
+      const M = window.WeSceneExtras.Mat4;
+      const n = ps.particles.length;
+      if (!this.pData || this.pData.length < n * 6 * 11) this.pData = new Float32Array(Math.max(n, 256) * 6 * 11 * 2);
+      const d = this.pData;
+      const model = this.modelMatrix(l);
+      const vp = this.viewProj3; const P = this.proj3;
+      const sc = Math.hypot(model[0], model[1], model[2]);
+      const tex = l.tex;
+      const fr0 = tex.frames && tex.frames.length ? tex.frames[0] : null;
+      const ratio = fr0 && fr0.w ? fr0.h / fr0.w : ((tex.ih || tex.h || 1) / (tex.iw || tex.w || 1)) || 1;
+      let o = 0;
+      for (const p of ps.particles) {
+        const w = M.transform(model, [p.pos[0], p.pos[1], p.pos[2] || 0, 1]);
+        const c = M.transform(vp, w);
+        if (c[3] <= 0.0001) continue;
+        const nx = c[0] / c[3]; const ny = c[1] / c[3]; const nz = c[2] / c[3];
+        if (nz < -1 || nz > 1) continue;
+        const hx = ((p.size * sc) / 2) * P[0] / c[3]; const hy = ((p.size * sc * ratio) / 2) * P[5] / c[3];
+        const cs = Math.cos(-p.rot); const sn = Math.sin(-p.rot);
+        const ax = cs * hx; const ay = sn * hy; const bx = -sn * hx; const by = cs * hy;
+        const pts = [[nx - ax - bx, ny - ay - by], [nx + ax - bx, ny + ay - by], [nx - ax + bx, ny - ay + by], [nx + ax + bx, ny + ay + by]];
+        let uv = [0, 0, tex.uvW || 1, tex.uvH || 1];
+        if (tex.frames && tex.frames.length > 1) {
+          const fi = Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
+          const fr = tex.frames[fi];
+          uv = [fr.x / tex.tw, fr.y / tex.th, (fr.x + fr.w) / tex.tw, (fr.y + fr.h) / tex.th];
+        }
+        const uvs = [[uv[0], uv[3]], [uv[2], uv[3]], [uv[0], uv[1]], [uv[2], uv[1]]];
+        const col = [p.color[0] * l.color[0], p.color[1] * l.color[1], p.color[2] * l.color[2], Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha))];
+        for (const idx of [0, 1, 2, 2, 1, 3]) {
+          d[o++] = pts[idx][0]; d[o++] = pts[idx][1]; d[o++] = nz; d[o++] = uvs[idx][0]; d[o++] = uvs[idx][1];
+          d[o++] = col[0]; d[o++] = col[1]; d[o++] = col[2]; d[o++] = col[3];
+          d[o++] = hx; d[o++] = hy;
+        }
+      }
+      if (!o) return;
+      gl.bindVertexArray(this.pVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, d.subarray(0, o), gl.DYNAMIC_DRAW);
+      gl.useProgram(this.pProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+      gl.uniform1i(this.pU.t, 0);
+      gl.uniform1i(this.pU.f, tex.format | 0);
+      gl.uniform1i(this.pU.refr, 0);
+      gl.uniform1f(this.pU.over, l.overbright || 1);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.white); gl.uniform1i(this.pU.nrm, 1);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.white); gl.uniform1i(this.pU.bg, 2);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      if (l.blending === 'additive') gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLES, 0, o / 11);
+      gl.disable(gl.DEPTH_TEST); gl.depthMask(true);
+      gl.bindVertexArray(this.vao);
+    }
+
     /** Particles drawn with the wallpaper's own particle shader (WE vertex layout, CPU-expanded quads). */
     drawParticlesCustom(l) {
       const ps = l.ps;
@@ -1362,8 +1713,8 @@
         const cz = oz + (p.pos[2] || 0);
         // Depth: points behind the camera vanish, far ones shrink toward the centre.
         const depth = this.camDist - cz;
-        if (depth < 1) continue;
-        const k = cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
+        if (depth < 1 && !(window.__pexp || "").includes("ortho")) continue;
+        const k = (window.__pexp || "").includes("ortho") ? 1 : cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
         const px = cz ? v.cx + (cx - v.cx) * k : cx;
         const py = cz ? v.cy + (cy - v.cy) * k : cy;
         if (!W.s[0] || !W.s[1]) continue; // zero-scale axis: invisible, as in WE
@@ -1460,7 +1811,8 @@
       this.target(this.sceneFbo);
       gl.disable(gl.BLEND);
       gl.clearColor(this.clear[0], this.clear[1], this.clear[2], 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clear(gl.COLOR_BUFFER_BIT | (this.is3D ? gl.DEPTH_BUFFER_BIT : 0));
+      if (this.is3D) this.updateCamera3D(time);
 
       // Layers used as a source by other layers' effects (_rt_imageLayerComposite_<id>) get their
       // effect chain computed first, so the reference is this frame's final image.
@@ -1473,11 +1825,13 @@
       }
       this.target(this.sceneFbo);
 
+      let modelsDone = false;
       for (const l of this.layers) {
         if (l.destroyed || l.kind === 'dummy' || !this.shown(l)) continue;
         if (window.__luminaSkip && window.__luminaSkip(l)) continue; // test hook
         try {
           if (l.kind === 'particle') this.drawParticles(l);
+          else if (l.kind === 'model') { if (!modelsDone) { modelsDone = true; this.drawModels3D(time); } }
           else this.drawLayer(l, time);
         } catch (err) { warn('camada', l.name, err.message); l.visible = false; }
       }
@@ -1618,6 +1972,14 @@
         if (l.basePass) {
           const res = this.runPass({ fbos: {}, name: 'material' }, l.basePass, fa, fb, time, w, h);
           if (res === fb) { cur = fb; other = fa; }
+          if (l.basePass.flipV) {
+            // Screen-space shaders place their own geometry (NDC from uv): flip into the layer's row-0-top convention.
+            gl.disable(gl.BLEND);
+            this.target(other);
+            this.drawBasic(cur.tex);
+            this.fullQuad(0, 1, 1, 0);
+            const tmp = cur; cur = other; other = tmp;
+          }
         } else {
           this.drawBasic(srcTex.tex, color, srcTex.format);
           tinted = true;

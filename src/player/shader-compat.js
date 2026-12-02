@@ -106,8 +106,35 @@ vec2 _luv(vec4 v) { return v.xy; }
     return lines.join('\n');
   }
 
+  // HLSL accepts integer literals where GLSL ES needs floats. For functions that only take floats
+  // (pow, step, smoothstep, mix/lerp) bare integer arguments are rewritten across the whole source,
+  // so calls spanning several lines are covered too (the line-based repair cannot reach those).
+  function floatifyFloatOnlyCalls(src) {
+    const starts = [...src.matchAll(/\b(pow|step|smoothstep|mix|lerp)\s*\(/g)].map((m) => m.index + m[0].length);
+    for (let k = starts.length - 1; k >= 0; k--) {
+      const open = starts[k];
+      let depth = 1; let i = open; const cuts = [open];
+      for (; i < src.length && depth > 0; i++) {
+        const c = src[i];
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') { depth--; if (!depth) break; }
+        else if (c === ',' && depth === 1) cuts.push(i + 1);
+      }
+      if (depth) continue;
+      cuts.push(i + 1);
+      let out = '';
+      for (let a = 0; a < cuts.length - 1; a++) {
+        const seg = src.slice(cuts[a], cuts[a + 1] - 1);
+        out += (/^\s*[-+]?\d+\s*$/.test(seg) ? seg.replace(/(\d+)(\s*)$/, '$1.0$2') : seg) + (a < cuts.length - 2 ? ',' : '');
+      }
+      src = src.slice(0, open) + out + src.slice(i);
+    }
+    return src;
+  }
+
   function translate(src, stage, defines) {
     src = src.replace(/\r\n?/g, '\n').replace(/^[ \t]*#version.*$/gm, '').replace(/^[ \t]*#require\b.*$/gm, '');
+    src = floatifyFloatOnlyCalls(src);
     src = balanceConditionals(src);
     const defined = new Set(Object.keys(defines));
     for (const m of src.matchAll(/^\s*#define\s+(\w+)/gm)) defined.add(m[1]);

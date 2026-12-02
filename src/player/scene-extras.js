@@ -498,6 +498,8 @@
 
   // ================================================================ particles
   const rnd = (a, b) => a + Math.random() * (b - a);
+  // WE random initializers: min + (max - min) * random^exponent (exponent > 1 favours small values).
+  const rndExp = (a, b, e) => a + Math.pow(Math.random(), e > 0 ? e : 1) * (b - a);
   const rndVec = (V, min, max, n = 3) => { const a = V.vec(min, n, new Array(n).fill(0)); const b = V.vec(max, n, a); return a.map((x, i) => rnd(x, b[i])); };
 
   class ParticleSystem {
@@ -535,19 +537,26 @@
         p.pos = origin.map((o, i) => o + rnd(-dmax[i], dmax[i]));
       } else {
         // sphererandom: random direction (masked by `directions`), distance in [min, max]
-        let d = [rnd(-1, 1) * dirs[0], rnd(-1, 1) * dirs[1], rnd(-1, 1) * dirs[2]];
-        const len = Math.hypot(...d) || 1;
-        d = d.map((x) => x / len);
-        const dist = rnd(dmin[0], dmax[0]);
-        p.pos = origin.map((o, i) => o + d[i] * dist);
+        const exp = window.__pexp || '';
+        if (exp.includes('vol')) {
+          // EXPERIMENT: uniform in the volume of a sphere scaled per axis by directions
+          let v; do { v = [rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)]; } while (Math.hypot(...v) > 1 || Math.hypot(...v) < dmin[0] / (dmax[0] || 1));
+          p.pos = origin.map((o, i) => o + v[i] * dirs[i] * dmax[0]);
+        } else {
+          let d = [rnd(-1, 1) * dirs[0], rnd(-1, 1) * dirs[1], rnd(-1, 1) * dirs[2]];
+          const len = Math.hypot(...d) || 1;
+          d = d.map((x) => x / len);
+          const dist = rnd(dmin[0], dmax[0]);
+          p.pos = origin.map((o, i) => o + d[i] * dist);
+        }
       }
       for (const it of this.init) {
         switch (it.name) {
-          case 'lifetimerandom': p.life = rnd(V.num(it.min, 1), V.num(it.max, 1)); break;
-          case 'sizerandom': p.size = rnd(V.num(it.min, 20), V.num(it.max, 20)); break;
+          case 'lifetimerandom': p.life = rndExp(V.num(it.min, 1), V.num(it.max, 1), V.num(it.exponent, 1)); break;
+          case 'sizerandom': p.size = rndExp(V.num(it.min, 20), V.num(it.max, 20), V.num(it.exponent, 1)); break;
           case 'velocityrandom': p.vel = rndVec(V, it.min, it.max); break;
           case 'colorrandom': p.color = rndVec(V, it.min, it.max).map((x) => x / 255); break;
-          case 'alpharandom': p.alpha = rnd(V.num(it.min, 1), V.num(it.max, 1)); break;
+          case 'alpharandom': p.alpha = rndExp(V.num(it.min, 1), V.num(it.max, 1), V.num(it.exponent, 1)); break;
           case 'rotationrandom': p.rot = rndVec(V, it.min, it.max)[2] || V.num(it.min, 0); break;
           case 'angularvelocityrandom': p.av = rndVec(V, it.min, it.max)[2]; break;
           case 'turbulentvelocityrandom': {
@@ -899,5 +908,116 @@
     return { parse, pose };
   })();
 
-  window.WeSceneExtras = { ScriptHost, ParticleSystem, loadFont, renderText, Vec2, Vec3, Vec4, WEMath, WEColor, Puppet };
+  // ================================================================ static 3D models
+  // WE .mdl (static): "MDLVxxxx\0", u32 vertex-format flags, u32, u32 sub-mesh count; per sub-mesh:
+  // material path, u32 (0), u32 vertex bytes + interleaved vertices, u32 index bytes + u16 indices.
+  // Vertex layout from the flags: position (always), normal (0x2), tangent vec4 (0x4), uv (0x8) or
+  // uv pair as vec4 (0x20, for lightmaps).
+  const Model3D = (() => {
+    const dec = new TextDecoder();
+    function parse(buf) {
+      const bytes = new Uint8Array(buf);
+      const dv = new DataView(buf);
+      if (bytes.length < 24 || dec.decode(bytes.subarray(0, 4)) !== 'MDLV') return null;
+      let o = bytes.indexOf(0) + 1;
+      const flags = dv.getUint32(o, true); const count = dv.getUint32(o + 8, true); o += 12;
+      if (!count || count > 256) return null;
+      const layout = { position: 0 };
+      let stride = 12;
+      if (flags & 0x2) { layout.normal = stride; stride += 12; }
+      if (flags & 0x4) { layout.tangent = stride; stride += 16; }
+      if (flags & 0x10) { layout.color = stride; stride += 16; }
+      if (flags & 0x8) { layout.uv = stride; stride += 8; } else if (flags & 0x20) { layout.uv4 = stride; stride += 16; }
+      const meshes = [];
+      for (let m = 0; m < count; m++) {
+        const e = bytes.indexOf(0, o);
+        if (e < 0) return null;
+        const material = dec.decode(bytes.subarray(o, e)); o = e + 1;
+        let found = null;
+        for (let p = o; p < o + 16 && p + 8 <= bytes.length; p++) {
+          const V = dv.getUint32(p, true);
+          if (!V || V % stride || p + 8 + V > bytes.length) continue;
+          const I = dv.getUint32(p + 4 + V, true);
+          if (!I || I % 2 || p + 8 + V + I > bytes.length) continue;
+          found = { p, V, I }; break;
+        }
+        if (!found) return null;
+        const { p, V, I } = found;
+        const nv = V / stride;
+        const vertices = bytes.slice(p + 4, p + 4 + V);
+        const wide = nv > 65535 && I % 4 === 0;
+        const ib = bytes.slice(p + 8 + V, p + 8 + V + I);
+        const indices = wide ? new Uint32Array(ib.buffer) : new Uint16Array(ib.buffer);
+        meshes.push({ material, nv, vertices, indices });
+        o = p + 8 + V + I;
+      }
+      return { flags, stride, layout, meshes };
+    }
+    return { parse };
+  })();
+
+  // ================================================================ 4x4 matrices (column-major, GL convention: M * v)
+  const Mat4 = {
+    sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+    cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+    norm: (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+    dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+    mul(a, b) {
+      const o = new Float32Array(16);
+      for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+        o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+      return o;
+    },
+    lookAt(eye, center, up) {
+      const f = Mat4.norm(Mat4.sub(center, eye));
+      const s = Mat4.norm(Mat4.cross(f, up));
+      const u = Mat4.cross(s, f);
+      return new Float32Array([s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -Mat4.dot(s, eye), -Mat4.dot(u, eye), Mat4.dot(f, eye), 1]);
+    },
+    perspective(fovy, aspect, near, far) {
+      const f = 1 / Math.tan(fovy / 2);
+      return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, (2 * far * near) / (near - far), 0]);
+    },
+    /** translate * rotate (euler radians, X then Y then Z) * scale */
+    trs(t, r, s) {
+      const [cx, cy, cz] = [Math.cos(r[0]), Math.cos(r[1]), Math.cos(r[2])];
+      const [sx, sy, sz] = [Math.sin(r[0]), Math.sin(r[1]), Math.sin(r[2])];
+      // R = Rz * Ry * Rx
+      const m00 = cz * cy; const m01 = cz * sy * sx - sz * cx; const m02 = cz * sy * cx + sz * sx;
+      const m10 = sz * cy; const m11 = sz * sy * sx + cz * cx; const m12 = sz * sy * cx - cz * sx;
+      const m20 = -sy; const m21 = cy * sx; const m22 = cy * cx;
+      return new Float32Array([m00 * s[0], m10 * s[0], m20 * s[0], 0, m01 * s[1], m11 * s[1], m21 * s[1], 0, m02 * s[2], m12 * s[2], m22 * s[2], 0, t[0], t[1], t[2], 1]);
+    },
+    mat3: (m) => [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]],
+    invert(m) {
+      const inv = new Float32Array(16);
+      inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+      inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+      inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+      inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+      inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+      inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+      inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+      inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+      inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+      inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+      inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+      inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+      inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+      inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+      inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+      inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+      const det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+      if (!det) return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      for (let i = 0; i < 16; i++) inv[i] /= det;
+      return inv;
+    },
+    transform(m, v) {
+      const x = v[0]; const y = v[1]; const z = v[2]; const w = v.length > 3 ? v[3] : 1;
+      return [m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w, m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w];
+    },
+  };
+
+  window.WeSceneExtras = { ScriptHost, ParticleSystem, loadFont, renderText, Vec2, Vec3, Vec4, WEMath, WEColor, Puppet, Model3D, Mat4 };
 })();
