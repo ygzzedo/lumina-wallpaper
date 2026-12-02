@@ -7,4 +7,5 @@ contextBridge.exposeInMainWorld('player', {
   onPointer: (cb) => ipcRenderer.on('player:pointer', (_e, p) => cb(p)),
   wantsMedia: () => ipcRenderer.send('player:wantsMedia'),
   onMedia: (cb) => ipcRenderer.on('player:media', (_e, m) => cb(m)),
+  stalled: () => ipcRenderer.send('player:stalled'),
 });

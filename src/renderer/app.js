@@ -343,7 +343,9 @@ function markSelection() {
 function previewMarkup(i) {
   if (i.type === 'video') return `<video src="${esc(i.fileUrl)}" autoplay loop muted playsinline></video>`;
   if (i.type === 'image') return `<img src="${esc(i.fileUrl)}" alt="">`;
-  if (i.type === 'scene') return i.previewUrl ? `<img src="${esc(i.previewUrl)}" alt="">` : '';
+  // Scenes and web pages are not run a second time inside the window (they can be heavy, and the
+  // live wallpaper already shows through the glass): their preview image stands in.
+  if (i.type === 'scene' || i.previewUrl) return i.previewUrl ? `<img src="${esc(i.previewUrl)}" alt="">` : '';
   const sandbox = i.source === 'we' ? ' sandbox="allow-scripts allow-same-origin"' : '';
   return `<iframe src="${esc(i.fileUrl)}" tabindex="-1"${sandbox}></iframe>`;
 }

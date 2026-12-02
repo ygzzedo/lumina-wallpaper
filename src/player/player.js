@@ -13,6 +13,11 @@ let audioWanted = false;
 // scene at a lower internal resolution; after a few, the wallpaper's preview is shown instead.
 let ctxLosses = 0;
 let ctxPenalty = 1;
+// Switching: the new wallpaper's preview image appears at once (crossfade) while the live one loads;
+// the live one then crossfades over it. Audio fades out and in instead of cutting.
+const FADE_MS = 450;
+const AUDIO_OUT_MS = 380;
+const AUDIO_IN_MS = 700;
 
 function build(c) {
   let node;
@@ -76,16 +81,17 @@ async function loadScene(canvas, c) {
   }, { once: true });
   try {
     const stats = await scene.load();
-    if (canvas !== el) { scene.destroy(); return; }
+    if (canvas !== el || scene.destroyed) { scene.destroy(); return; }
     applyScene(scene);
     scene.play();
     canvas.dataset.stats = JSON.stringify(stats);
     reveal(canvas);
   } catch (err) {
-    console.warn('[player] cena não pôde ser renderizada:', err.message);
+    const aborted = scene.destroyed;
     scene.destroy();
     canvas.__scene = null;
-    if (canvas !== el) return;
+    if (aborted || canvas !== el) return; // superseded by another wallpaper
+    console.warn('[player] cena não pôde ser renderizada:', err.message);
     showPreview(canvas, c, err.message);
   }
 }
@@ -103,6 +109,7 @@ function showPreview(node, c, reason) {
 }
 
 function disposeNode(node) {
+  clearInterval(node.__fadeT);
   if (node.__scene) { node.__scene.destroy(); node.__scene = null; }
   if (node.tagName === 'VIDEO') { node.pause(); node.removeAttribute('src'); node.load(); }
   node.remove();
@@ -110,13 +117,74 @@ function disposeNode(node) {
 
 function reveal(node) {
   if (node !== el) return;
+  const preview = cfg && cfg.preview;
+  if (!preview) node.__gain = 0;
   apply();
+  if (!preview) fadeAudio(node, 1, AUDIO_IN_MS);
   requestAnimationFrame(() => node.classList.add('on'));
-  // Remove previous layers once the fade is done.
+  // Remove the layers this one replaces once the fade is done. Newer layers (a switch
+  // made during the fade) sit after it in the stage and stay.
   setTimeout(() => {
-    for (const old of [...stage.children]) if (old !== node) disposeNode(old);
-  }, cfg && cfg.preview ? 0 : 700);
-  if (cfg && cfg.preview) signalPreviewReady(node);
+    if (!node.isConnected) return;
+    for (const old of [...stage.children]) { if (old === node) break; disposeNode(old); }
+  }, preview ? 0 : FADE_MS + 60);
+  if (preview) signalPreviewReady(node);
+}
+
+// ---------------------------------------------------------------- switching
+/** Preview image shown right away for wallpapers that take a moment to load (scenes, web pages). */
+function bridgeFor(c) {
+  if (c.preview || !c.previewUrl || (c.type !== 'scene' && c.type !== 'web')) return null;
+  const img = document.createElement('img');
+  img.className = 'layer bridge fit-cover';
+  img.draggable = false;
+  img.decoding = 'async';
+  img.addEventListener('load', () => {
+    if (!img.isConnected) return;
+    requestAnimationFrame(() => img.classList.add('on'));
+    // Once it covers the old wallpaper, the old one goes away (frees the GPU for the new scene).
+    setTimeout(() => {
+      if (!img.isConnected) return;
+      for (const n of [...stage.children]) { if (n === img) break; if (n !== el) disposeNode(n); }
+    }, FADE_MS + 60);
+  }, { once: true });
+  img.src = c.previewUrl;
+  return img;
+}
+
+/** The outgoing wallpaper: audio fades out; one that never appeared is dropped at once. */
+function retire(node) {
+  if (node.__retired) return;
+  node.__retired = true;
+  if (!node.classList.contains('on')) { disposeNode(node); return; }
+  fadeAudio(node, 0, AUDIO_OUT_MS, () => {
+    if (node.tagName === 'IFRAME') {
+      try { node.contentWindow.postMessage({ lumina: 'state', paused: false, muted: true, volume: 0, rate: 1, fps: cfg.fps ?? 30 }, '*'); } catch { /* gone */ }
+    }
+  });
+}
+
+// ---------------------------------------------------------------- audio levels
+/** Volume of one layer = its wallpaper's volume x its fade gain. */
+function nodeAudio(node) {
+  const g = node.__gain ?? 1;
+  const vol = Math.max(0, Math.min(1, (node.__vol ?? 0) * g));
+  const muted = !!node.__muted || g <= 0.001;
+  if (node.tagName === 'VIDEO') { node.volume = vol; node.muted = muted; } else if (node.__scene) node.__scene.setAudio(vol, muted);
+}
+
+function fadeAudio(node, to, ms, done) {
+  clearInterval(node.__fadeT);
+  const from = node.__gain ?? 1;
+  const t0 = performance.now();
+  const step = () => {
+    const k = Math.min(1, (performance.now() - t0) / ms);
+    node.__gain = from + (to - from) * (1 - (1 - k) * (1 - k));
+    nodeAudio(node);
+    if (k >= 1) { clearInterval(node.__fadeT); node.__fadeT = 0; if (done) done(); }
+  };
+  node.__fadeT = setInterval(step, 25);
+  step();
 }
 
 function signalPreviewReady(node) {
@@ -220,7 +288,7 @@ function applyScene(scene) {
   const rs = (cfg.renderScale ?? 1) * ctxPenalty;
   const ad = cfg.adaptive !== false;
   if (scene.opts.renderScale !== rs || scene.opts.adaptive !== ad) scene.setQuality(rs, ad);
-  scene.setAudio(effectiveVolume(), isMuted());
+  if (el && el.__scene === scene) { el.__vol = effectiveVolume(); el.__muted = isMuted(); nodeAudio(el); } else scene.setAudio(effectiveVolume(), isMuted());
   scene.setPaused(!!state.paused);
   if (scene.wantsAudio) wantAudio();
   if (scene.wantsMedia && !scene.mediaRequested && !cfg.preview && window.player.wantsMedia) {
@@ -237,8 +305,9 @@ function apply() {
     el.classList.add(`fit-${p.fit || 'cover'}`);
   }
   if (cfg.type === 'video') {
-    el.volume = effectiveVolume();
-    el.muted = isMuted();
+    el.__vol = effectiveVolume();
+    el.__muted = isMuted();
+    nodeAudio(el);
     el.playbackRate = p.rate || 1;
     if (state.paused || cfg.preview) el.pause();
     else el.play().catch(() => {});
@@ -277,16 +346,32 @@ function updateAudioLoop() {
   }
 }
 
+let lastMedia = null;
 window.addEventListener('message', (e) => {
   if (!el || el.tagName !== 'IFRAME' || e.source !== el.contentWindow) return;
   const d = e.data;
   if (d && d.lumina === 'we-audio-request' && !cfg.preview) wantAudio();
+  if (d && d.lumina === 'we-media-request' && !cfg.preview) {
+    el.__wantsMedia = true;
+    if (lastMedia) sendMedia(el, lastMedia);
+    if (window.player.wantsMedia) window.player.wantsMedia();
+  }
 });
+
+function sendMedia(node, m) {
+  try { node.contentWindow.postMessage({ lumina: 'we-media', data: m }, '*'); } catch { /* gone */ }
+}
 
 window.addEventListener('error', (e) => console.warn('[player] erro:', e.error && e.error.stack ? e.error.stack.split('\n').slice(0, 3).join(' | ') : e.message));
 
 window.player.onPointer((p) => { if (el && el.__scene) el.__scene.setPointer(p); });
-if (window.player.onMedia) window.player.onMedia((m) => { if (el && el.__scene && el.__scene.scripts) el.__scene.scripts.dispatchMedia(m); });
+if (window.player.onMedia) {
+  window.player.onMedia((m) => {
+    lastMedia = m;
+    if (el && el.__scene && el.__scene.scripts) el.__scene.scripts.dispatchMedia(m);
+    else if (el && el.__wantsMedia) sendMedia(el, m);
+  });
+}
 
 window.addEventListener('resize', () => { if (el && el.__scene) el.__scene.onResize(); });
 
@@ -304,9 +389,21 @@ window.player.onConfig((c) => {
   ctxPenalty = 1;
   if (audioTimer) { clearInterval(audioTimer); audioTimer = null; }
   LuminaAudio.stop();
+  for (const n of [...stage.children]) retire(n);
+  const bridge = bridgeFor(c);
+  if (bridge) stage.appendChild(bridge);
   el = build(c);
   stage.appendChild(el);
 });
+
+// Watchdog: when frames stop being produced while the wallpaper should be playing (the layer lost
+// its compositor, e.g. after sleep), the main process rebuilds it. One frame request every 8 s.
+setInterval(() => {
+  if (!cfg || cfg.preview || state.paused || !el || !window.player.stalled) return;
+  let fired = false;
+  requestAnimationFrame(() => { fired = true; });
+  setTimeout(() => { if (!fired && !state.paused) window.player.stalled(); }, 2500);
+}, 8000);
 
 window.player.onState((s) => {
   state = s;

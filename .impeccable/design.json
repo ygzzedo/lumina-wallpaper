@@ -1,0 +1,276 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-02T14:00:00Z",
+  "title": "Design System: Lumina Wallpaper",
+  "extensions": {
+    "colorMeta": {
+      "accent-violet": {
+        "role": "primary",
+        "displayName": "Lumina Violet",
+        "canonical": "oklch(61% 0.23 285)",
+        "tonalRamp": [
+          "oklch(18% 0.06 285)",
+          "oklch(28% 0.11 285)",
+          "oklch(38% 0.16 285)",
+          "oklch(48% 0.2 285)",
+          "oklch(61% 0.23 285)",
+          "oklch(72% 0.16 285)",
+          "oklch(84% 0.09 285)",
+          "oklch(95% 0.03 285)"
+        ]
+      },
+      "ink-white": {
+        "role": "neutral",
+        "displayName": "Ink White",
+        "canonical": "oklch(97% 0.006 275)"
+      },
+      "ink-soft": {
+        "role": "neutral",
+        "displayName": "Soft Ink",
+        "canonical": "oklch(78% 0.02 275)"
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Muted Ink",
+        "canonical": "oklch(65% 0.025 275)"
+      },
+      "ground-fallback": {
+        "role": "neutral",
+        "displayName": "Fallback Ground",
+        "canonical": "oklch(15% 0.015 275)",
+        "tonalRamp": [
+          "oklch(12% 0.012 275)",
+          "oklch(15% 0.015 275)",
+          "oklch(20% 0.018 275)",
+          "oklch(26% 0.02 275)",
+          "oklch(34% 0.02 275)",
+          "oklch(48% 0.02 275)",
+          "oklch(70% 0.015 275)",
+          "oklch(94% 0.006 275)"
+        ]
+      },
+      "veil": {
+        "role": "neutral",
+        "displayName": "Night Veil"
+      },
+      "pane-side": {
+        "role": "neutral",
+        "displayName": "Sidebar Glass"
+      },
+      "pane": {
+        "role": "neutral",
+        "displayName": "Pane Glass"
+      },
+      "control": {
+        "role": "neutral",
+        "displayName": "Control Glass"
+      },
+      "control-raised": {
+        "role": "neutral",
+        "displayName": "Raised Glass"
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Hairline"
+      },
+      "edge": {
+        "role": "neutral",
+        "displayName": "Edge"
+      },
+      "top-light": {
+        "role": "neutral",
+        "displayName": "Top Light"
+      },
+      "menu": {
+        "role": "neutral",
+        "displayName": "Menu Glass"
+      },
+      "danger": {
+        "role": "error",
+        "displayName": "Danger"
+      },
+      "warn": {
+        "role": "warning",
+        "displayName": "Warn"
+      },
+      "close-red": {
+        "role": "error",
+        "displayName": "Close Red"
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "One page headline per page, on the bare backdrop."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Inspector title, empty states."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Pane headings on settings pages."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "All UI text."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Sentence-case labels above control groups."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Counts in badges and chips."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "File paths only."
+      }
+    },
+    "shadows": [
+      {
+        "name": "floating-layer",
+        "value": "0 24px 60px -20px rgba(0, 0, 0, .7)",
+        "purpose": "Popovers, context menus, modals and toasts above other UI."
+      },
+      {
+        "name": "accent-lift",
+        "value": "0 10px 22px -12px var(--accent), inset 0 1px 0 rgba(255, 255, 255, .22)",
+        "purpose": "Active nav pill and primary buttons, lit from below."
+      },
+      {
+        "name": "top-light",
+        "value": "inset 0 1px 0 rgba(255, 255, 255, .1)",
+        "purpose": "Thin light along every pane's top edge; panes cast no drop shadow."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out-expo",
+        "value": "cubic-bezier(.16, 1, .3, 1)",
+        "purpose": "Page, popover and toast entrances."
+      },
+      {
+        "name": "ease-standard",
+        "value": "cubic-bezier(.4, 0, .2, 1)",
+        "purpose": "Hover and state transitions; wallpaper crossfade (450ms)."
+      },
+      {
+        "name": "page-in",
+        "value": "380ms",
+        "purpose": "Page entrance (fade, 8px rise, 3px blur), only when the page changes."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "min-window",
+        "value": "980px"
+      },
+      {
+        "name": "rail-auto",
+        "value": "1120px"
+      },
+      {
+        "name": "inspector-narrow",
+        "value": "1240px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Navigation item",
+      "kind": "nav",
+      "refersTo": "nav-item",
+      "description": "Sidebar row; the active one is a solid accent pill with a marker on the pane edge.",
+      "html": "<nav class=\"ds-side\"><a class=\"ds-nav\" href=\"#\"><svg width=\"19\" height=\"19\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"2\"/></svg>Biblioteca<span class=\"ds-count\">128</span></a><a class=\"ds-nav ds-on\" href=\"#\"><svg width=\"19\" height=\"19\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\"><path d=\"M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.5 6.7 19.4l1.2-6L3.4 9.3l6-.7z\"/></svg>Favoritos<span class=\"ds-count\">12</span></a></nav>",
+      "css": ".ds-side { width: 224px; padding: 12px; border-radius: 20px; background: rgba(15, 18, 28, .64); border: 1px solid rgba(255, 255, 255, .085); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .1); display: grid; gap: 4px; font: 500 13.5px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; } .ds-nav { position: relative; display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px 0 12px; border-radius: 10px; color: #b5b9c9; text-decoration: none; transition: background .16s, color .16s; } .ds-nav:hover { background: rgba(255, 255, 255, .055); color: #f4f5fa; } .ds-nav:focus-visible { outline: 2px solid #7c5cff; outline-offset: 2px; } .ds-count { margin-left: auto; font-size: 11.5px; padding: 1px 7px; border-radius: 9px; background: rgba(255, 255, 255, .07); color: #8c92a6; } .ds-on { background: #7c5cff; color: #fff; box-shadow: 0 10px 22px -12px #7c5cff, inset 0 1px 0 rgba(255, 255, 255, .22); } .ds-on .ds-count { background: rgba(255, 255, 255, .2); color: #fff; } .ds-on::before { content: ''; position: absolute; left: -12px; top: 10px; width: 3px; height: 20px; border-radius: 0 3px 3px 0; background: #7c5cff; }"
+    },
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one main action on a surface (apply wallpaper).",
+      "html": "<button class=\"ds-btn-primary\">Aplicar</button>",
+      "css": ".ds-btn-primary { height: 36px; padding: 0 16px; border: 0; border-radius: 10px; background: #7c5cff; color: #fff; font: 600 13px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; box-shadow: 0 10px 22px -12px #7c5cff, inset 0 1px 0 rgba(255, 255, 255, .22); cursor: pointer; transition: filter .16s, transform .1s; } .ds-btn-primary:hover { filter: brightness(1.08); } .ds-btn-primary:active { transform: translateY(1px); } .ds-btn-primary:focus-visible { outline: 2px solid #f4f5fa; outline-offset: 2px; }"
+    },
+    {
+      "name": "Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "Secondary actions on glass.",
+      "html": "<button class=\"ds-btn\">Editar</button>",
+      "css": ".ds-btn { height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, .085); background: rgba(15, 18, 28, .56); color: #f4f5fa; font: 500 13px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; cursor: pointer; transition: background .16s, transform .1s; } .ds-btn:hover { background: rgba(255, 255, 255, .095); } .ds-btn:active { transform: translateY(1px); } .ds-btn:focus-visible { outline: 2px solid #7c5cff; outline-offset: 2px; }"
+    },
+    {
+      "name": "Filter chip",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Library filters; the selected chip inverts to a solid light tab.",
+      "html": "<div class=\"ds-chips\"><button class=\"ds-chip ds-chip-on\">Todos <span>128</span></button><button class=\"ds-chip\">Cena <span>74</span></button><button class=\"ds-chip\">Vídeo <span>31</span></button></div>",
+      "css": ".ds-chips { display: flex; gap: 8px; } .ds-chip { height: 34px; padding: 0 14px; border-radius: 17px; border: 1px solid rgba(255, 255, 255, .07); background: rgba(255, 255, 255, .055); color: #b5b9c9; font: 500 13px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; cursor: pointer; transition: background .16s, color .16s; } .ds-chip span { color: #8c92a6; margin-left: 4px; } .ds-chip:hover { background: rgba(255, 255, 255, .095); color: #f4f5fa; } .ds-chip:focus-visible { outline: 2px solid #7c5cff; outline-offset: 2px; } .ds-chip-on, .ds-chip-on:hover { background: #f4f5fa; color: #0b0d14; border-color: transparent; } .ds-chip-on span { color: #4a5063; }"
+    },
+    {
+      "name": "Wallpaper card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "Library grid item: 16:9 thumbnail, title and type.",
+      "html": "<article class=\"ds-card\" tabindex=\"0\"><div class=\"ds-thumb\"></div><div class=\"ds-title\">Neon Rain</div><div class=\"ds-meta\">Cena · 4K</div></article>",
+      "css": ".ds-card { width: 220px; padding: 6px 6px 10px; border-radius: 14px; background: rgba(255, 255, 255, .035); border: 1px solid transparent; cursor: pointer; transition: transform .2s cubic-bezier(.16, 1, .3, 1), background .16s; font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; } .ds-thumb { aspect-ratio: 16 / 9; border-radius: 9px; background: linear-gradient(160deg, #26304a, #121624); } .ds-title { margin: 9px 4px 0; color: #f4f5fa; font-size: 13px; font-weight: 600; } .ds-meta { margin: 2px 4px 0; color: #8c92a6; font-size: 12px; } .ds-card:hover { transform: translateY(-2px); background: rgba(255, 255, 255, .06); } .ds-card:focus-visible { outline: 2px solid #7c5cff; outline-offset: 2px; }"
+    },
+    {
+      "name": "Search field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Sidebar search with the Ctrl F hint.",
+      "html": "<label class=\"ds-search\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-3.5-3.5\"/></svg><input placeholder=\"Buscar\"><kbd>Ctrl F</kbd></label>",
+      "css": ".ds-search { display: flex; align-items: center; gap: 8px; width: 224px; height: 36px; padding: 0 10px; border-radius: 10px; background: rgba(255, 255, 255, .055); border: 1px solid rgba(255, 255, 255, .09); color: #8c92a6; } .ds-search input { flex: 1; min-width: 0; border: 0; background: none; outline: none; color: #f4f5fa; caret-color: #7c5cff; font: 13px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; } .ds-search kbd { font: 11px 'Segoe UI', system-ui, sans-serif; color: #b5b9c9; padding: 1px 6px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, .09); } .ds-search:focus-within { border-color: #7c5cff; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Frosted pane over a live window",
+    "overview": "Lumina's window is a sheet of frosted glass laid over the user's own animated wallpaper. The Windows 11 acrylic backdrop blurs what sits behind the window, and the interface floats on it as separate panes: a rounded sidebar and content panes, each with a hairline edge and a thin top light. The wallpaper is the colour of the room; the chrome stays neutral navy-black.\n\nDensity is that of a desktop tool used in short visits: one large headline, one row of filter chips, then the card grid and inspector. Accent colour does three jobs only: where you are, what to do, what is chosen.",
+    "keyCharacteristics": [
+      "Acrylic backdrop with a navy veil; opaque fallback when transparency is off.",
+      "Floating panes separated by the backdrop, not by borders on a solid ground.",
+      "Flat violet accent, user-selectable; no gradients.",
+      "Selected chips invert to a solid light tab.",
+      "Segoe UI Variable Display and Text."
+    ],
+    "rules": [
+      {
+        "name": "The Three-Jobs Rule",
+        "body": "The accent marks location, the primary action and selection. Never decoration.",
+        "section": "colors"
+      },
+      {
+        "name": "The No-Gradient Rule",
+        "body": "Fills are flat; the only gradient is the sidebar's top light.",
+        "section": "colors"
+      },
+      {
+        "name": "The Sentence-Case Rule",
+        "body": "No uppercase tracked labels or eyebrows.",
+        "section": "typography"
+      },
+      {
+        "name": "The Glass-Casts-No-Shadow Rule",
+        "body": "Panes on the backdrop get no drop shadow; only layers over other UI do.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do let the backdrop separate panes, with 10-18px of bare glass between them.",
+      "Do use flat accent fills for exactly location, primary action and selection.",
+      "Do keep backdrop text at ink-white and display size.",
+      "Do ease entrances with cubic-bezier(.16, 1, .3, 1) and respect reduced motion."
+    ],
+    "donts": [
+      "Don't use gradients on buttons, text, pills or backgrounds.",
+      "Don't add glow halos or decorative colour blobs.",
+      "Don't put uppercase letter-spaced labels above headings.",
+      "Don't give panes on the backdrop a drop shadow.",
+      "Don't apply backdrop-filter to panes; the system acrylic already blurs."
+    ]
+  }
+}

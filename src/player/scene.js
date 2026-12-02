@@ -164,9 +164,38 @@
       return r.arrayBuffer();
     }
 
-    async fetchText(rel) {
-      const r = await fetch(this.url(rel));
-      return r.ok ? r.text() : null;
+    // Text files (JSON, shaders) are cached by path: the asset prefetch and the loader share them.
+    fetchText(rel) {
+      if (!this.textCache) this.textCache = new Map();
+      let p = this.textCache.get(rel);
+      if (!p) {
+        p = fetch(this.url(rel)).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+        this.textCache.set(rel, p);
+      }
+      return p;
+    }
+
+    /**
+     * Starts fetching (and decoding) everything the scene's objects reference, in parallel, so the
+     * object-by-object build below mostly finds it ready: model/effect/material JSON, shader sources
+     * and textures of visible objects.
+     */
+    prefetch(scene) {
+      if (this.opts.compileOnly) return;
+      const seen = new Set();
+      const visit = (v, depth) => {
+        if (depth > 8 || !v || typeof v !== 'object' || this.destroyed) return;
+        if (Array.isArray(v)) { for (const x of v) visit(x, depth + 1); return; }
+        for (const [k, x] of Object.entries(v)) {
+          if (typeof x === 'string') {
+            if (/\.json$/i.test(x) && !seen.has(x)) { seen.add(x); this.fetchJson(x).then((j) => visit(j, depth + 1)).catch(() => {}); }
+            else if (k === 'shader' && !seen.has('s:' + x)) { seen.add('s:' + x); this.fetchText(`shaders/${x}.vert`); this.fetchText(`shaders/${x}.frag`); }
+          } else if (k === 'textures' && Array.isArray(x)) {
+            for (const tn of x) if (typeof tn === 'string' && tn && !/^_rt_/i.test(tn)) this.texture(tn);
+          } else if (x && typeof x === 'object') visit(x, depth + 1);
+        }
+      };
+      for (const o of scene.objects || []) if (o && o.visible !== false) visit(o, 0);
     }
 
     async fetchJson(rel) {
@@ -915,10 +944,12 @@
 
     // ---------------------------------------------------------------- scene loading
     async load() {
+      const t0 = performance.now();
       this.initGl();
       const sceneFile = this.opts.sceneFile || 'scene.json';
       const scene = await this.fetchJson(sceneFile);
       if (!scene) throw new Error(`${sceneFile} não encontrado`);
+      this.prefetch(scene);
       this.scripts = new window.WeSceneExtras.ScriptHost(this);
       this.particleSystems = [];
       // 3D scenes (models, lights, perspective camera) can't be drawn faithfully by this 2D renderer;
@@ -968,6 +999,7 @@
       } : null;
       if (this.parallax) this.wantsPointer = true;
       for (const obj of scene.objects || []) {
+        if (this.destroyed) throw new Error('cancelado');
         try {
           if (obj.image) await this.addImage(obj);
           else if (obj.sound) this.addSound(obj);
@@ -994,8 +1026,12 @@
       for (const l of this.layers) if (refs.has(String(l.objId))) l.keepComposite = true;
       this.stats.layers = this.layers.length;
       this.stats.skipped = [...new Set(this.stats.skipped)];
+      this.stats.loadMs = Math.round(performance.now() - t0);
       if (!this.layers.length) throw new Error('nenhuma camada renderizável');
       this.resize();
+      // Scene time starts at the first frame, as in WE: intros play from the
+      // beginning however long loading took.
+      this.start = performance.now();
       this.loaded = true;
       window.__luminaScene = this; // inspection hook for the dev harness
       log('carregada', JSON.stringify(this.stats));

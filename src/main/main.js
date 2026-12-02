@@ -24,6 +24,9 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // - No spare renderer process kept warm in the background.
 app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling,MediaSessionService,CalculateNativeWinOcclusion,SpareRendererForSitePerProcess');
 app.commandLine.appendSwitch('disable-background-networking');
+// After a GPU process crash (a heavy scene running out of video memory) Chromium would block WebGL
+// for the page, leaving every later scene on its static preview until a restart.
+app.disableDomainBlockingFor3DAPIs();
 
 // Serves the local Wallpaper Engine library (see wallpaper-engine.js).
 protocol.registerSchemesAsPrivileged([{ scheme: 'lumina-we', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
@@ -207,6 +210,12 @@ function createWall(display, wallpaperId) {
   if (process.env.LUMINA_SNAPSHOT) win.webContents.on('console-message', (e, ...args) => console.log('[wall]', e.message ?? args[1]));
   if (process.env.LUMINA_PASS_DEBUG) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript('window.__luminaPassDebug = true'));
   if (process.env.LUMINA_WALL_JS) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript(process.env.LUMINA_WALL_JS));
+  // A crashed wallpaper renderer leaves a frozen frame on the desktop: bring the layer back.
+  win.webContents.on('render-process-gone', (_e, details) => {
+    if (quitting || details.reason === 'clean-exit') return;
+    console.warn('wallpaper renderer gone:', details.reason);
+    recoverWalls('render-process-gone');
+  });
   win.webContents.once('did-finish-load', () => {
     entry.host = desktop.attach(win, display.phys);
     win.showInactive();
@@ -264,6 +273,18 @@ function syncWalls({ rebuild = false } = {}) {
   }
   // Without our layer Windows keeps the last frame; repaint the user's static wallpaper.
   if (removedAny) setTimeout(() => desktop.refreshStaticWallpaper(), 50);
+}
+
+// Rebuilds the wallpaper layers after a crash or a stall, at most a few times per few minutes
+// (a wallpaper that crashes on load would otherwise loop).
+const recoveries = [];
+function recoverWalls(reason) {
+  const now = Date.now();
+  while (recoveries.length && now - recoveries[0] > 5 * 60 * 1000) recoveries.shift();
+  if (recoveries.length >= 4) return;
+  recoveries.push(now);
+  console.warn('recovering wallpaper layers:', reason);
+  scheduleRebuild();
 }
 
 let rebuildTimer = null;
@@ -767,6 +788,13 @@ app.whenReady().then(() => {
   features.startPointerFeed({ getWalls: () => walls, isPaused: () => settings.get('paused') });
   // Media events for scene scripts (track title widgets): the helper only runs while a wallpaper asks for it.
   mediaFeed = new features.MediaFeed({ getWalls: () => walls });
+  // The player saw its frames stop while it should be playing (e.g. after the display slept):
+  // rebuild the layer, but only while someone is at the PC.
+  ipcMain.on('player:stalled', (e) => {
+    if (!walls.size || ![...walls.values()].some((w) => w.win && !w.win.isDestroyed() && w.win.webContents === e.sender)) return;
+    if (powerMonitor.getSystemIdleState(60) !== 'active') return;
+    recoverWalls('frames stalled');
+  });
   ipcMain.on('player:wantsMedia', (e) => {
     const entry = [...walls.values()].find((w) => w.win && !w.win.isDestroyed() && w.win.webContents === e.sender);
     if (entry) mediaFeed.want(entry);
@@ -885,6 +913,7 @@ async function devSceneSurvey(dir) {
   if (process.env.LUMINA_ONLY) scenes = scenes.filter((i) => process.env.LUMINA_ONLY.split(',').includes(i.id));
   const report = [];
   const logs = [];
+  const savedAssignments = settings.get('assignments'); // the survey runs on the real profile
   await wait(3000);
   for (const item of scenes) {
     applyWallpaper(item.id, display.id);
@@ -898,7 +927,18 @@ async function devSceneSurvey(dir) {
       await wait(250);
       res = await entry.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); if (!c) return null; if (c.dataset.stats) return { ok: true, stats: JSON.parse(c.dataset.stats) }; if (c.dataset.fallback !== undefined) return { ok: false, error: c.dataset.fallback }; return null; })()`);
     }
-    await wait(Number(process.env.LUMINA_SURVEY_WAIT || 1200));
+    // LUMINA_SURVEY_FRAMEJS: evaluated in the wallpaper's own frames now and after the wait.
+    const frameProbe = async (tag) => {
+      if (!process.env.LUMINA_SURVEY_FRAMEJS) return;
+      for (const fr of entry.win.webContents.mainFrame.framesInSubtree) {
+        if (fr === entry.win.webContents.mainFrame) continue;
+        try { logs.push(`${item.id} FRAME ${tag} ${JSON.stringify(await fr.executeJavaScript(process.env.LUMINA_SURVEY_FRAMEJS))}`); } catch (err) { logs.push(`${item.id} FRAME ${tag} error ${err.message}`); }
+      }
+    };
+    await frameProbe('start');
+    // WE reference captures were taken ~6 s into each scene.
+    await wait(Number(process.env.LUMINA_SURVEY_WAIT || 6000));
+    await frameProbe('end');
     const img = await entry.win.webContents.capturePage();
     // LUMINA_SNAPSHOT_PNG keeps tiny particles measurable (JPEG smears them).
     if (process.env.LUMINA_SNAPSHOT_PNG) fs.writeFileSync(path.join(dir, `${item.id}.png`), img.resize({ width: 480, quality: 'best' }).toPNG());
@@ -916,6 +956,7 @@ async function devSceneSurvey(dir) {
   }
   fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify(report, null, 1));
   fs.writeFileSync(path.join(dir, 'logs.txt'), logs.join('\n'));
+  settings.set({ assignments: savedAssignments });
   quitting = true;
   app.quit();
 }

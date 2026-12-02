@@ -2,7 +2,7 @@
 // before the page's own scripts. Provides:
 //   - window.wallpaperPropertyListener calls: applyUserProperties / applyGeneralProperties / setPaused
 //   - window.wallpaperRegisterAudioListener (fed with the PC's audio by the Lumina player)
-//   - no-op stubs for the media integration APIs
+//   - the media integration APIs (now-playing track and playback state from Windows)
 //   - frame-rate cap and a real pause (requestAnimationFrame, CSS animations, media)
 (function () {
   'use strict';
@@ -43,11 +43,34 @@
     post({ lumina: 'we-audio-request' });
   };
   const noop = function () {};
-  for (const name of [
-    'wallpaperRegisterMediaStatusListener', 'wallpaperRegisterMediaPropertiesListener',
-    'wallpaperRegisterMediaThumbnailListener', 'wallpaperRegisterMediaPlaybackListener',
-    'wallpaperRegisterMediaTimelineListener', 'wallpaperRequestRandomFileForProperty',
-  ]) if (!window[name]) window[name] = noop;
+  if (!window.wallpaperRequestRandomFileForProperty) window.wallpaperRequestRandomFileForProperty = noop;
+  // Media widgets: the player forwards the Windows "now playing" session (title, artist, state).
+  const media = { status: [], properties: [], playback: [], thumbnail: [], timeline: [] };
+  let mediaNow = null;
+  let mediaAsked = false;
+  const fire = (list, arg) => { for (const cb of list) { try { cb(arg); } catch (err) { console.error(err); } } };
+  const mediaProps = (m) => ({ title: m.title || '', artist: m.artist || '', subTitle: m.subTitle || '', albumTitle: m.albumTitle || '', albumArtist: m.albumArtist || '', genres: '', contentType: 'music' });
+  for (const [name, key] of [['wallpaperRegisterMediaStatusListener', 'status'], ['wallpaperRegisterMediaPropertiesListener', 'properties'],
+    ['wallpaperRegisterMediaThumbnailListener', 'thumbnail'], ['wallpaperRegisterMediaPlaybackListener', 'playback'], ['wallpaperRegisterMediaTimelineListener', 'timeline']]) {
+    window[name] = function (cb) {
+      if (typeof cb !== 'function') return;
+      media[key].push(cb);
+      if (!mediaAsked) { mediaAsked = true; post({ lumina: 'we-media-request' }); }
+      if (mediaNow) {
+        if (key === 'status') cb({ enabled: true });
+        else if (key === 'properties') cb(mediaProps(mediaNow));
+        else if (key === 'playback') cb({ state: mediaNow.state | 0 });
+      }
+    };
+  }
+  function onMedia(m) {
+    const prev = mediaNow;
+    mediaNow = m;
+    if (!prev) fire(media.status, { enabled: true });
+    if (!prev || ['title', 'artist', 'subTitle', 'albumTitle', 'albumArtist'].some((k) => (prev[k] || '') !== (m[k] || ''))) fire(media.properties, mediaProps(m));
+    if (!prev || (prev.state | 0) !== (m.state | 0)) fire(media.playback, { state: m.state | 0 });
+  }
+  if (!window.wallpaperMediaIntegration) window.wallpaperMediaIntegration = { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
 
   const listener = () => window.wallpaperPropertyListener || null;
   function call(fn, arg) {
@@ -93,6 +116,7 @@
     if (!d || typeof d !== 'object' || e.source !== window.parent) return;
     if (d.lumina === 'state') applyState(d);
     else if (d.lumina === 'we-props') { props = d.props || {}; deliverProps(); }
+    else if (d.lumina === 'we-media' && d.data) onMedia(d.data);
     else if (d.lumina === 'we-audio') {
       if (ctl.paused) return;
       const arr = d.data;
