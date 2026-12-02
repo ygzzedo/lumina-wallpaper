@@ -840,7 +840,7 @@ async function devCompileTest(dir) {
       const c = document.createElement('canvas');
       c.style.cssText = 'position:fixed;width:64px;height:64px';
       document.body.appendChild(c);
-      const sc = new WeScene(c, ${base}, { compileOnly: true });
+      const sc = new WeScene(c, ${base}, { compileOnly: true, sceneFile: ${JSON.stringify(it.file || "scene.json")} });
       let out;
       try { const st = await sc.load(); out = { ok: true, ...st }; }
       catch (e) { out = { ok: false, error: e.message, failures: sc.stats.failures, compiled: sc.stats.compiled }; }
