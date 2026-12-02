@@ -1269,7 +1269,10 @@
         const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
         const cx = W.o[0] + ox + lx * lcs - ly * lsn;
         const cy = W.o[1] + oy + lx * lsn + ly * lcs;
-        const half = (p.size * Math.max(W.s[0], W.s[1])) / 2;
+        // Non-uniform object scale squashes the sprites (a 0 axis hides them, as in WE).
+        const hx = (p.size * Math.abs(W.s[0])) / 2; const hy = (p.size * Math.abs(W.s[1])) / 2;
+        const half = Math.max(hx, hy);
+        if (!hx || !hy) continue;
         let ax; let ay; let bx; let by; // half-axes
         if (trail) {
           const sp = Math.hypot(p.vel[0], p.vel[1]) || 1;
@@ -1278,7 +1281,7 @@
           ax = ux * len; ay = uy * len; bx = -uy * half; by = ux * half;
         } else {
           const c = Math.cos(-p.rot); const sn = Math.sin(-p.rot);
-          ax = c * half; ay = sn * half; bx = -sn * half; by = c * half;
+          ax = c * hx; ay = sn * hx; bx = -sn * hy; by = c * hy;
         }
         const pts = [[cx - ax - bx, cy - ay - by], [cx + ax - bx, cy + ay - by], [cx - ax + bx, cy - ay + by], [cx + ax + bx, cy + ay + by]];
         let uv = [0, 0, tex.uvW || 1, tex.uvH || 1];
@@ -1360,6 +1363,7 @@
         const k = cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
         const px = cz ? v.cx + (cx - v.cx) * k : cx;
         const py = cz ? v.cy + (cy - v.cy) * k : cy;
+        if (!W.s[0] || !W.s[1]) continue; // zero-scale axis: invisible, as in WE
         const size = p.size * sc * k;
         const a = Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha));
         const life = p.life > 0 ? p.age / p.life : 0;
