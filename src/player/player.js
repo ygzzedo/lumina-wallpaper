@@ -196,6 +196,10 @@ function applyScene(scene) {
   scene.setAudio(effectiveVolume(), isMuted());
   scene.setPaused(!!state.paused);
   if (scene.wantsAudio) wantAudio();
+  if (scene.wantsMedia && !scene.mediaRequested && !cfg.preview && window.player.wantsMedia) {
+    scene.mediaRequested = true;
+    window.player.wantsMedia();
+  }
 }
 
 function apply() {
@@ -255,6 +259,7 @@ window.addEventListener('message', (e) => {
 window.addEventListener('error', (e) => console.warn('[player] erro:', e.error && e.error.stack ? e.error.stack.split('\n').slice(0, 3).join(' | ') : e.message));
 
 window.player.onPointer((p) => { if (el && el.__scene) el.__scene.setPointer(p); });
+if (window.player.onMedia) window.player.onMedia((m) => { if (el && el.__scene && el.__scene.scripts) el.__scene.scripts.dispatchMedia(m); });
 
 window.addEventListener('resize', () => { if (el && el.__scene) el.__scene.onResize(); });
 

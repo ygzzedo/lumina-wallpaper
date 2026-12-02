@@ -129,4 +129,91 @@ function startPointerFeed({ getWalls, isPaused }) {
   }, 33);
 }
 
-module.exports = { readWeConfig, matchWeWallpapers, WindowsWallpaperSync, startPointerFeed };
+// ---------------------------------------------------------------- media integration (WE SceneScript media events)
+
+// Polls Windows' media session (SMTC) and prints a JSON line whenever track or playback state changes.
+const MEDIA_SCRIPT = `
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+function Wait-Op($op, [Type]$t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $null = $task.Wait(5000); $task.Result }
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+$mgr = Wait-Op ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$last = ''
+while ($true) {
+  $o = [ordered]@{ title = ''; artist = ''; subTitle = ''; albumTitle = ''; albumArtist = ''; status = 0 }
+  try {
+    $s = $mgr.GetCurrentSession()
+    if ($s) {
+      try { $p = Wait-Op ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]); $o.title = $p.Title; $o.artist = $p.Artist; $o.subTitle = $p.Subtitle; $o.albumTitle = $p.AlbumTitle; $o.albumArtist = $p.AlbumArtist } catch { }
+      try { $o.status = [int]$s.GetPlaybackInfo().PlaybackStatus } catch { }
+    }
+  } catch { }
+  $j = $o | ConvertTo-Json -Compress
+  if ($j -ne $last) { $last = $j; [Console]::Out.WriteLine($j); [Console]::Out.Flush() }
+  Start-Sleep -Milliseconds 1500
+}
+`;
+
+/**
+ * Feeds the current Windows media track to wallpapers whose scripts listen for media events.
+ * The helper process only runs while at least one such wallpaper is active.
+ */
+class MediaFeed {
+  constructor({ getWalls }) {
+    this.getWalls = getWalls;
+    this.proc = null;
+    this.current = null;
+    this.timer = setInterval(() => { if (this.proc && !this.listeners().length) this.stop(); }, 10000);
+  }
+
+  listeners() {
+    return [...this.getWalls().values()].filter((e) => e.wantsMedia && e.win && !e.win.isDestroyed());
+  }
+
+  want(entry) {
+    entry.wantsMedia = true;
+    if (this.current) entry.win.webContents.send('player:media', this.current);
+    this.start();
+  }
+
+  start() {
+    if (this.proc) return;
+    const { spawn } = require('child_process');
+    const encoded = Buffer.from(MEDIA_SCRIPT, 'utf16le').toString('base64');
+    const proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { windowsHide: true });
+    this.proc = proc;
+    let buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line.startsWith('{')) continue;
+        try { this.publish(JSON.parse(line)); } catch { /* partial line */ }
+      }
+    });
+    proc.on('exit', () => { if (this.proc === proc) this.proc = null; });
+    proc.on('error', () => { if (this.proc === proc) this.proc = null; });
+  }
+
+  publish(info) {
+    // SMTC status: 4 playing, 5 paused; WE MediaPlaybackEvent: 1 playing, 2 paused, 0 stopped.
+    this.current = { ...info, state: info.status === 4 ? 1 : info.status === 5 ? 2 : 0 };
+    for (const e of this.listeners()) e.win.webContents.send('player:media', this.current);
+  }
+
+  stop() {
+    if (this.proc) { try { this.proc.kill(); } catch { /* gone */ } }
+    this.proc = null;
+  }
+
+  dispose() {
+    clearInterval(this.timer);
+    this.stop();
+  }
+}
+
+module.exports = { readWeConfig, matchWeWallpapers, WindowsWallpaperSync, startPointerFeed, MediaFeed };

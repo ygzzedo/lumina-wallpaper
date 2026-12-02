@@ -381,6 +381,46 @@
     }
 
     // ---------------------------------------------------------------- FBOs
+    /** Material pass of a model drawn in screen space (its vertex shader never uses the model/camera matrices), else null. */
+    async screenModelPass(path) {
+      const buf = await this.fetchBuf(path);
+      if (!buf || buf.byteLength < 24) return null;
+      const bytes = new Uint8Array(buf);
+      if (String.fromCharCode(...bytes.slice(0, 4)) !== 'MDLV') return null;
+      const start = bytes.indexOf(0) + 1 + 12;
+      const end = bytes.indexOf(0, start);
+      if (end <= start) return null;
+      const matPath = new TextDecoder().decode(bytes.slice(start, end));
+      const mat = await this.fetchJson(matPath);
+      const pass = mat && mat.passes && mat.passes[0];
+      if (!pass || !pass.shader) return null;
+      // Raw text (no includes): headers declare the matrices even when the shader never uses them.
+      const vs = await this.fetchText(`shaders/${pass.shader}.vert`);
+      if (!vs || !/gl_Position\s*=/.test(vs) || /g_(ModelViewProjection|Model|ViewProjection)Matrix/.test(vs)) return null;
+      return pass;
+    }
+
+    /** Full-scene background drawn by a screen-space model's own material shader. */
+    async addScreenModel(obj, pass) {
+      const layer = this.baseLayer(obj, 'image');
+      Object.assign(layer, {
+        tex: this.whiteTex,
+        size: [this.sceneW, this.sceneH],
+        origin: [this.sceneW / 2, this.sceneH / 2, 0],
+        scale: [1, 1, 1],
+        angles: [0, 0, 0],
+        blending: String(pass.blending || 'translucent').toLowerCase(),
+        effects: [],
+      });
+      layer.basePass = await this.buildPass(pass, {}, { base: true });
+      layer.modelPath = String(obj.model);
+      this.registerNode(layer, obj);
+      layer.originalOrigin = layer.origin.slice();
+      layer.parallaxDepth = [0, 0];
+      this.layers.push(layer);
+      this.attachScripts(layer, obj);
+    }
+
     /** Parses a WE puppet .mdl mesh (positions + UVs + u16 triangles). Bones/animation are not applied (rest pose). */
     static parseMdl(buf) {
       const b = new DataView(buf);
@@ -419,8 +459,8 @@
       const w = tex.iw || tex.w; const h = tex.ih || tex.h;
       if (!this.puppetProg) {
         this.puppetProg = this.compile(
-          '#version 300 es\nin vec2 p; in vec2 u; uniform vec2 half; uniform int mode; out vec2 v;\nvoid main(){ v = u; gl_Position = mode == 1 ? vec4(p, 0.0, 1.0) : vec4(p.x / half.x, -p.y / half.y, 0.0, 1.0); }',
-          '#version 300 es\nprecision highp float; in vec2 v; uniform sampler2D t; uniform int mode; uniform vec2 uvs; out vec4 o;\nvoid main(){ if (mode == 1) { vec4 c = texture(t, v); o = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); } else { vec4 c = texture(t, v * uvs); o = vec4(c.rgb * c.a, c.a); } }');
+          '#version 300 es\nin vec2 p; in vec2 u; uniform vec2 hsz; uniform int mode; out vec2 v;\nvoid main(){ v = u; gl_Position = mode == 1 ? vec4(p, 0.0, 1.0) : vec4(p.x / hsz.x, -p.y / hsz.y, 0.0, 1.0); }',
+          '#version 300 es\nprecision highp float; precision highp int; in vec2 v; uniform sampler2D t; uniform int mode; uniform vec2 uvs; out vec4 o;\nvoid main(){ if (mode == 1) { vec4 c = texture(t, v); o = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); } else { vec4 c = texture(t, v * uvs); o = vec4(c.rgb * c.a, c.a); } }');
         gl.bindAttribLocation(this.puppetProg, 0, 'p');
         gl.bindAttribLocation(this.puppetProg, 1, 'u');
         gl.linkProgram(this.puppetProg);
@@ -447,7 +487,7 @@
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.tex);
       gl.uniform1i(U('t'), 0); gl.uniform1i(U('mode'), 0);
-      gl.uniform2f(U('half'), w / 2, h / 2); gl.uniform2f(U('uvs'), tex.uvW || 1, tex.uvH || 1);
+      gl.uniform2f(U('hsz'), w / 2, h / 2); gl.uniform2f(U('uvs'), tex.uvW || 1, tex.uvH || 1);
       gl.drawElements(gl.TRIANGLES, mesh.idx.length, gl.UNSIGNED_SHORT, 0);
       // 2) back to straight alpha like every other layer texture
       const quad = new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1]);
@@ -566,8 +606,14 @@
       this.particleSystems = [];
       // 3D scenes (models, lights, perspective camera) can't be drawn faithfully by this 2D renderer;
       // failing here makes the player show the wallpaper's own preview instead of a broken frame.
-      if ((scene.objects || []).some((o) => o.model) || (scene.general && scene.general.orthogonalprojection === null)) {
-        throw new Error('cena 3D');
+      if (scene.general && scene.general.orthogonalprojection === null) throw new Error('cena 3D');
+      // Screen-space models (a quad whose vertex shader ignores the model/camera matrices, like the
+      // "bgfade" backgrounds of older default scenes) are plain 2D backgrounds; any other model is 3D.
+      const screenModels = new Map();
+      for (const o of (scene.objects || []).filter((x) => x.model)) {
+        const mp = await this.screenModelPass(String(o.model)).catch(() => null);
+        if (!mp) throw new Error('cena 3D');
+        screenModels.set(o, mp);
       }
       const g = scene.general || {};
       const V = this.V;
@@ -600,6 +646,7 @@
           else if (obj.sound) this.addSound(obj);
           else if (obj.particle) await this.addParticles(obj);
           else if (obj.text) await this.addText(obj);
+          else if (obj.model && screenModels.has(obj)) await this.addScreenModel(obj, screenModels.get(obj));
           else if (obj.model) this.stats.skipped.push('modelos 3D');
           else if (obj.origin !== undefined || obj.scale !== undefined) this.registerNode(this.baseLayer(obj, 'group'), obj);
         } catch (err) {
@@ -616,6 +663,7 @@
       if (!this.layers.length) throw new Error('nenhuma camada renderizável');
       this.resize();
       this.loaded = true;
+      window.__luminaScene = this; // inspection hook for the dev harness
       log('carregada', JSON.stringify(this.stats));
       return this.stats;
     }
@@ -653,7 +701,9 @@
       const pass = material && material.passes && material.passes[0] ? material.passes[0] : {};
       let tex = null;
       if (kind === 'image') {
-        const texName = (pass.textures || [])[0];
+        // Instanced models (e.g. launcher icons) carry their own texture in obj.instance.
+        const instTex = obj.instance && Array.isArray(obj.instance.textures) ? obj.instance.textures[0] : null;
+        const texName = instTex || (pass.textures || [])[0];
         if (!texName || /^_rt_/i.test(texName)) throw new Error('camada sem textura própria');
         tex = await this.texture(texName);
         if (!tex) throw new Error('textura indisponível');
@@ -1076,9 +1126,13 @@
       if (anim && anim.frame != null && !anim.playing) {
         f = tex.frames[Math.min(tex.frames.length - 1, anim.frame)] || f;
       } else {
+        // Scripted play() restarts from frame 0 (anim.start); otherwise it runs on scene time.
         const rate = anim ? anim.rate : 1;
-        let t = tex.duration > 0 ? ((time * rate) % tex.duration + tex.duration) % tex.duration : 0;
-        for (const fr of tex.frames) { if (t < fr.time) { f = fr; break; } t -= fr.time; }
+        const local = time - (anim && anim.start != null ? anim.start : 0);
+        let t = tex.duration > 0 ? ((local * rate) % tex.duration + tex.duration) % tex.duration : 0;
+        let idx = 0;
+        for (let i = 0; i < tex.frames.length; i++) { const fr = tex.frames[i]; if (t < fr.time) { f = fr; idx = i; break; } t -= fr.time; }
+        if (anim) anim.current = idx;
       }
       return [f.x / tex.tw, f.y / tex.th, (f.x + f.w) / tex.tw, (f.y + f.h) / tex.th];
     }

@@ -110,7 +110,7 @@
     return `${code}\n;return { ${getters} };`;
   }
 
-  const ARG_NAMES = ['engine', 'thisLayer', 'thisScene', 'thisObject', 'input', 'shared', 'localStorage', 'console', 'createScriptProperties', 'Vec2', 'Vec3', 'Vec4', 'WEMath', 'WEColor', '__modules'];
+  const ARG_NAMES = ['engine', 'thisLayer', 'thisScene', 'thisObject', 'input', 'shared', 'localStorage', 'console', 'createScriptProperties', 'Vec2', 'Vec3', 'Vec4', 'WEMath', 'WEColor', '__modules', 'MediaPlaybackEvent'];
 
   class ScriptHost {
     constructor(scene) {
@@ -211,8 +211,14 @@
         originalOrigin: { get: () => new Vec3(l.originalOrigin || l.origin), enumerable: true },
         parallaxDepth: { get: () => new Vec2(l.parallaxDepth || [0, 0]), set: (v) => { l.parallaxDepth = parts(v, 2); } },
       });
-      p.getParent = () => null;
-      p.getChildren = () => [];
+      p.getParent = () => {
+        const par = l.parentId != null && scene.nodes ? scene.nodes.get(String(l.parentId)) : null;
+        return par && par !== l ? this.proxy(par) : null;
+      };
+      p.getChildren = () => (scene.nodes ? [...new Set(scene.nodes.values())] : [])
+        .filter((n) => n !== l && n.parentId != null && String(n.parentId) === String(l.objId))
+        .map((n) => this.proxy(n));
+      p.id = l.objId;
       p.getTextureAnimation = () => this.textureAnimation(l);
       p.getAnimation = () => null;
       p.play = () => {}; p.stop = () => {}; p.pause = () => {};
@@ -223,16 +229,20 @@
     textureAnimation(l) {
       const tex = l.tex;
       const frames = (tex && tex.frames) || [];
-      const ctl = l.anim || (l.anim = { playing: true, frame: null, rate: 1 });
+      const ctl = l.anim || (l.anim = { playing: true, frame: null, rate: 1, start: null, current: 0 });
+      const scene = this.scene;
+      const now = () => scene.lastTime || 0;
+      const last = () => Math.max(0, (frames.length || 1) - 1);
       return {
         get frameCount() { return frames.length || 1; },
+        get duration() { return (tex && tex.duration) || 0; },
         get rate() { return ctl.rate; }, set rate(v) { ctl.rate = Number(v) || 0; },
-        play: () => { ctl.playing = true; ctl.frame = null; },
-        stop: () => { ctl.playing = false; ctl.frame = 0; },
-        pause: () => { ctl.playing = false; },
+        play: () => { if (!ctl.playing || ctl.start == null) ctl.start = now(); ctl.playing = true; ctl.frame = null; },
+        stop: () => { ctl.playing = false; ctl.frame = 0; ctl.current = 0; },
+        pause: () => { ctl.frame = ctl.playing ? ctl.current || 0 : ctl.frame; ctl.playing = false; },
         isPlaying: () => ctl.playing,
-        setFrame: (f) => { ctl.playing = false; ctl.frame = Math.max(0, Math.min((frames.length || 1) - 1, Math.floor(f))); },
-        getFrame: () => (ctl.frame == null ? 0 : ctl.frame),
+        setFrame: (f) => { ctl.playing = false; ctl.frame = Math.max(0, Math.min(last(), Math.floor(f))); ctl.current = ctl.frame; },
+        getFrame: () => (ctl.playing ? ctl.current || 0 : ctl.frame == null ? 0 : ctl.frame),
       };
     }
 
@@ -268,13 +278,14 @@
         // eslint-disable-next-line no-new-func
         const fn = new Function(...ARG_NAMES, body);
         mod = fn(this.engine, this.proxy(layer), this.thisScene, this.proxy(layer), this.input, this.shared, this.localStorage, console,
-          () => createScriptProperties(overrides), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } });
+          () => createScriptProperties(overrides), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } }, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
       } catch (err) {
         warn('script não compilou', layer.name, prop, err.message);
         return;
       }
       const s = { layer, prop, mod, errors: 0, inited: false };
       this.scripts.push(s);
+      if (mod && ['mediaPropertiesChanged', 'mediaPlaybackChanged', 'mediaStatusChanged'].some((k) => typeof mod[k] === 'function')) this.scene.wantsMedia = true;
       this.scene.animated = true;
     }
 
@@ -285,6 +296,8 @@
 
     setProp(s, v) {
       if (v === undefined) return;
+      // A script returning NaN components (e.g. a vector built before its inputs exist) must not wipe the layer.
+      if (v && typeof v === 'object' && ['x', 'y', 'z'].some((k) => k in v && !Number.isFinite(Number(v[k])))) return;
       const p = this.proxy(s.layer);
       try { p[s.prop] = v; } catch { s.layer[s.prop] = v; }
     }
@@ -314,6 +327,8 @@
           s.inited = true;
           const r = this.run('init', s, this.getProp(s));
           if (r !== undefined) this.setProp(s, r);
+          // WE delivers every user property once right after init (scripts often finish setup there).
+          this.run('applyUserProperties', s, this.engine.userProperties);
         }
         const r = this.run('update', s, this.getProp(s));
         if (r !== undefined) this.setProp(s, r);
@@ -322,6 +337,21 @@
 
     applyUserProperties(props) {
       for (const s of this.scripts) this.run('applyUserProperties', s, props);
+    }
+
+    /** Windows media session -> WE media events (status, properties on track change, playback on state change). */
+    dispatchMedia(m) {
+      if (!m) return;
+      const prev = this.media || {};
+      this.media = m;
+      const props = { title: m.title || '', artist: m.artist || '', subTitle: m.subTitle || '', albumTitle: m.albumTitle || '', albumArtist: m.albumArtist || '', genres: '', contentType: 'music' };
+      const trackChanged = ['title', 'artist', 'subTitle', 'albumTitle', 'albumArtist'].some((k) => (prev[k] || '') !== (m[k] || ''));
+      for (const s of this.scripts) {
+        if (!prev.sent) this.run('mediaStatusChanged', s, { enabled: true });
+        if (trackChanged || !prev.sent) this.run('mediaPropertiesChanged', s, props);
+        if (prev.state !== m.state || !prev.sent) this.run('mediaPlaybackChanged', s, { state: m.state | 0 });
+      }
+      this.media.sent = true;
     }
 
     destroy() {

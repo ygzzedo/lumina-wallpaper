@@ -42,6 +42,7 @@ let settings;
 let library;
 let we = null;
 let winSync = null;
+let mediaFeed = null;
 const TERMS_VERSION = 1;
 const QUALITY_SCALE = { low: 0.6, medium: 0.8, high: 1, ultra: 1 };
 const lang = () => i18n.resolve(settings.get('language'), app.getLocale());
@@ -746,6 +747,12 @@ app.whenReady().then(() => {
   screen.on('display-metrics-changed', scheduleRebuild);
   setInterval(monitorTick, 750);
   features.startPointerFeed({ getWalls: () => walls, isPaused: () => settings.get('paused') });
+  // Media events for scene scripts (track title widgets): the helper only runs while a wallpaper asks for it.
+  mediaFeed = new features.MediaFeed({ getWalls: () => walls });
+  ipcMain.on('player:wantsMedia', (e) => {
+    const entry = [...walls.values()].find((w) => w.win && !w.win.isDestroyed() && w.win.webContents === e.sender);
+    if (entry) mediaFeed.want(entry);
+  });
   winSync = new features.WindowsWallpaperSync({ dir: path.join(app.getPath('userData'), 'desktop'), settings });
   if (settings.get('replaceWindowsWallpaper')) scheduleWindowsSync(5000);
   powerMonitor.on('on-battery', forceStateRefresh);
@@ -942,6 +949,7 @@ app.on('window-all-closed', () => { /* keep running in the tray */ });
 app.on('before-quit', () => {
   quitting = true;
   settings?.flush();
+  mediaFeed?.dispose();
   const had = walls.size > 0;
   for (const id of [...walls.keys()]) destroyWall(id);
   if (had && !settings?.get('replaceWindowsWallpaper')) desktop.refreshStaticWallpaper();
