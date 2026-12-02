@@ -885,6 +885,8 @@ async function devSceneSurvey(dir) {
     }
     await wait(Number(process.env.LUMINA_SURVEY_WAIT || 1200));
     const img = await entry.win.webContents.capturePage();
+    // LUMINA_SNAPSHOT_PNG keeps tiny particles measurable (JPEG smears them).
+    if (process.env.LUMINA_SNAPSHOT_PNG) fs.writeFileSync(path.join(dir, `${item.id}.png`), img.resize({ width: 480, quality: 'best' }).toPNG());
     fs.writeFileSync(path.join(dir, `${item.id}.jpg`), img.resize({ width: 480 }).toJPEG(80));
     entry.win.webContents.removeListener('console-message', onLog);
     // Image sanity: share of near-black pixels, mean brightness and colour spread.

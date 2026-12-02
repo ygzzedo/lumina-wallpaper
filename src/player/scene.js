@@ -1546,7 +1546,9 @@
           const [x0, y0] = toScene(p0); const [x1, y1] = toScene(p1);
           const dx = x1 - x0; const dy = y1 - y0; const len = Math.hypot(dx, dy);
           if (len < 1e-4) continue;
-          const h0 = p0.size * sc; const h1 = p1.size * sc; // WE rope geometry: centre ± size
+          // WE rope geometry: centre ± size. System flag 1 (wireframe) draws only edges: thin lines.
+          const wire = (Number(ps.def.flags) & 1) !== 0;
+          const h0 = wire ? 0.75 / this.view.s : (p0.size * sc) / 2; const h1 = wire ? 0.75 / this.view.s : (p1.size * sc) / 2;
           const nx = -dy / len; const ny = dx / len;
           const c0 = colOf(p0); const c1 = colOf(p1);
           const v0 = (i * uvs) % 1; const v1 = v0 + uvs;
@@ -1559,9 +1561,11 @@
         const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
         const cx = W.o[0] + ox + lx * lcs - ly * lsn;
         const cy = W.o[1] + oy + lx * lsn + ly * lcs;
+        // 2D scenes: the orthographic camera clips particles at z >= ~2000 (measured in WE).
+        if (((l.origin && l.origin[2]) || 0) + (p.pos[2] || 0) >= 2000) continue;
         // Non-uniform object scale squashes the sprites (a 0 axis hides them, as in WE).
         // WE: sprite width = size, height = size x texture (or frame) aspect ratio.
-        const hx = (p.size * Math.abs(W.s[0])) / 2; const hy = (p.size * texRatio * Math.abs(W.s[1])) / 2;
+        const hx = (p.size * Math.abs(W.s[0])) / 4; const hy = (p.size * texRatio * Math.abs(W.s[1])) / 4; // WE sprites are size/2 wide
         const half = Math.max(hx, hy);
         if (!hx || !hy) continue;
         let ax; let ay; let bx; let by; // half-axes
@@ -1634,7 +1638,7 @@
         if (c[3] <= 0.0001) continue;
         const nx = c[0] / c[3]; const ny = c[1] / c[3]; const nz = c[2] / c[3];
         if (nz < -1 || nz > 1) continue;
-        const hx = ((p.size * sc) / 2) * P[0] / c[3]; const hy = ((p.size * sc * ratio) / 2) * P[5] / c[3];
+        const hx = ((p.size * sc) / 4) * P[0] / c[3]; const hy = ((p.size * sc * ratio) / 4) * P[5] / c[3];
         const cs = Math.cos(-p.rot); const sn = Math.sin(-p.rot);
         const ax = cs * hx; const ay = sn * hy; const bx = -sn * hx; const by = cs * hy;
         const pts = [[nx - ax - bx, ny - ay - by], [nx + ax - bx, ny + ay - by], [nx - ax + bx, ny - ay + by], [nx + ax + bx, ny + ay + by]];
@@ -1704,6 +1708,8 @@
       const sc = Math.max(W.s[0], W.s[1]);
       const oz = Number(l.origin && l.origin[2]) || 0;
       const UV = [[0, 0], [1, 0], [0, 1], [1, 1]];
+      // System flag 4 = "perspective rendering"; without it z only matters to the shader (e.g. focus blur).
+      const persp = (Number(ps.def.flags) & 4) !== 0;
       const v = this.view;
       let o = 0;
       for (const p of ps.particles) {
@@ -1711,19 +1717,20 @@
         const cx = W.o[0] + ox + lx * lcs - ly * lsn;
         const cy = W.o[1] + oy + lx * lsn + ly * lcs;
         const cz = oz + (p.pos[2] || 0);
+        if (cz >= 2000) continue; // orthographic near plane of 2D scenes (measured in WE)
         // Depth: points behind the camera vanish, far ones shrink toward the centre.
         const depth = this.camDist - cz;
-        if (depth < 1 && !(window.__pexp || "").includes("ortho")) continue;
-        const k = (window.__pexp || "").includes("ortho") ? 1 : cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
+        if (persp && depth < 1) continue;
+        const k = persp && cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
         const px = cz ? v.cx + (cx - v.cx) * k : cx;
         const py = cz ? v.cy + (cy - v.cy) * k : cy;
         if (!W.s[0] || !W.s[1]) continue; // zero-scale axis: invisible, as in WE
-        const size = p.size * sc * k;
+        const size = (p.size * sc * k) / 2; // the WE vertex carries half the particle size
         const a = Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha));
         const life = p.life > 0 ? p.age / p.life : 0;
         const rot = typeof p.rot === 'number' ? p.rot : 0;
         for (const idx of [0, 1, 2, 2, 1, 3]) {
-          d[o++] = px; d[o++] = py; d[o++] = cz;
+          d[o++] = px; d[o++] = py; d[o++] = p.pos[2] || 0; // the shader sees the local (system-space) depth
           d[o++] = UV[idx][0]; d[o++] = UV[idx][1]; d[o++] = rot; d[o++] = size;
           d[o++] = 0; d[o++] = 0;
           d[o++] = p.color[0]; d[o++] = p.color[1]; d[o++] = p.color[2]; d[o++] = a;

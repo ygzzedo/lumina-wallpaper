@@ -536,19 +536,13 @@
       if (e.name === 'boxrandom') {
         p.pos = origin.map((o, i) => o + rnd(-dmax[i], dmax[i]));
       } else {
-        // sphererandom: random direction (masked by `directions`), distance in [min, max]
-        const exp = window.__pexp || '';
-        if (exp.includes('vol')) {
-          // EXPERIMENT: uniform in the volume of a sphere scaled per axis by directions
-          let v; do { v = [rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)]; } while (Math.hypot(...v) > 1 || Math.hypot(...v) < dmin[0] / (dmax[0] || 1));
-          p.pos = origin.map((o, i) => o + v[i] * dirs[i] * dmax[0]);
-        } else {
-          let d = [rnd(-1, 1) * dirs[0], rnd(-1, 1) * dirs[1], rnd(-1, 1) * dirs[2]];
-          const len = Math.hypot(...d) || 1;
-          d = d.map((x) => x / len);
-          const dist = rnd(dmin[0], dmax[0]);
-          p.pos = origin.map((o, i) => o + d[i] * dist);
-        }
+        // sphererandom (measured against WE with probe scenes): a point uniform in the volume of a ball
+        // of radius distancemax (shell from distancemin), then scaled per axis by "directions"
+        // ("1.8 0.2 1" is a wide, flat ellipsoid; a 0 flattens that axis).
+        const z = rnd(-1, 1); const a = rnd(0, Math.PI * 2); const r = Math.sqrt(1 - z * z);
+        const u = [r * Math.cos(a), r * Math.sin(a), z];
+        const dist = dmin[0] + (dmax[0] - dmin[0]) * Math.cbrt(Math.random());
+        p.pos = origin.map((o, i) => o + u[i] * dirs[i] * dist);
       }
       for (const it of this.init) {
         switch (it.name) {
