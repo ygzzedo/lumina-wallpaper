@@ -82,7 +82,10 @@ const weUrl = (item, rel = '') => `lumina-we://w/${item.id}/${rel}`;
 function weValues(item) {
   const saved = (settings.data.props[item.id] || {}).we || {};
   const out = {};
-  for (const p of item.weProps || []) {
+  // WE hands properties over sorted by name (some wallpapers rely on that order, e.g. "effect"
+  // must arrive before "scene" in the Corsair collection).
+  const defs = (item.weProps || []).slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const p of defs) {
     if (p.type === 'text') continue;
     out[p.name] = { value: p.name in saved ? saved[p.name] : p.value, type: p.type };
   }

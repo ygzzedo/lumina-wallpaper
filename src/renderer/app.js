@@ -813,7 +813,9 @@ function postWeProps(i, values) {
   const frame = $('.preview iframe');
   if (!frame || i.type !== 'web') return;
   const payload = {};
-  for (const d of i.weProps || []) if (d.type !== 'text') payload[d.name] = { value: values[d.name], type: d.type };
+  // Same order as WE (sorted by name).
+  const defs = (i.weProps || []).slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const d of defs) if (d.type !== 'text') payload[d.name] = { value: values[d.name], type: d.type };
   try { frame.contentWindow.postMessage({ lumina: 'we-props', props: payload }, '*'); } catch { /* not ready */ }
 }
 

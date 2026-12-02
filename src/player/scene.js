@@ -974,6 +974,9 @@
       layer.halign = String(V.resolve(obj.horizontalalign) || 'center').toLowerCase();
       layer.valign = String(V.resolve(obj.verticalalign) || 'center').toLowerCase();
       layer.box = obj.size != null ? V.vec(obj.size, 2, [0, 0]) : null;
+      // "anchor" pins a corner/edge of the text block to the origin (e.g. topright for HUD scores).
+      const anchor = String(V.resolve(obj.anchor) || 'none').toLowerCase();
+      if (obj.alignment == null && anchor !== 'none' && anchor !== 'center') layer.alignment = anchor;
       layer.blending = 'translucent';
       layer.family = this.opts.compileOnly ? 'sans-serif' : await window.WeSceneExtras.loadFont(this, V.resolve(obj.font));
       this.registerNode(layer, obj);
