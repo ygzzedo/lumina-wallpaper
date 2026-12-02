@@ -336,10 +336,13 @@
       return { tex, w: allocW, h: allocH, tw: allocW, th: allocH, iw: w, ih: h, uvW: w / allocW, uvH: h / allocH };
     }
 
-    // Images bigger than they will ever appear on screen are decoded straight to on-screen size:
-    // identical pixels on the monitor, a fraction of the GPU memory.
+    // Textures load at full size, like WE: effects run at texture resolution and the GPU's mipmaps
+    // make the best downscale. Only images more than twice the screen's size are reduced, and never
+    // below twice the screen (pre-shrinking a 4K scene for a 1080p screen visibly softened it).
+    get decodeScale() { return Math.min(1, 2 * (this.texScale || 1)); }
+
     async decodeImage(data, origW, origH) {
-      const s = this.texScale || 1;
+      const s = this.decodeScale;
       const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
       if (s < 0.95 && origW > 256 && origH > 256) Object.assign(opts, { resizeWidth: Math.max(1, Math.round(origW * s)), resizeHeight: Math.max(1, Math.round(origH * s)), resizeQuality: 'high' });
       return createImageBitmap(new Blob([data]), opts);
@@ -493,7 +496,7 @@
       const w = tex.iw || tex.w; const h = tex.ih || tex.h;
       const animated = !!(model.skeleton && model.anims.size && layers.some((l) => l.visible !== false && model.anims.has(Number(l.animation))));
       // Animated puppets redraw every frame: keep their buffer near screen resolution.
-      const ps = animated ? Math.max(0.25, Math.min(1, (this.texScale || 1) * (this.opts.renderScale ?? 1))) : 1;
+      const ps = animated ? Math.max(0.25, Math.min(1, this.decodeScale * (this.opts.renderScale ?? 1))) : 1;
       const pw = Math.max(1, Math.round(w * ps)); const ph = Math.max(1, Math.round(h * ps));
       if (!this.puppetProg) {
         this.puppetProg = this.compile(
@@ -1339,6 +1342,8 @@
       layer.overbright = V.num((pass.constantshadervalues || {}).ui_editor_properties_overbright, 1);
       if (Number((pass.combos || {}).REFRACT) && (pass.textures || [])[1]) {
         layer.refract = await this.texture(pass.textures[1]);
+        // WE: screen offset = normal x refract amount (UV units), whatever the particle size.
+        layer.refractAmount = V.num((pass.constantshadervalues || {}).ui_editor_properties_refract_amount, 0.05);
         if (layer.refract) this.needsSceneCopy = true;
       }
       // Wallpaper-specific particle shaders (colour blends, soft focus...) run through the compat layer.
@@ -1417,7 +1422,9 @@
       const effect = await this.fetchJson(inst.file);
       if (!effect) throw new Error('effect.json não encontrado');
       const fbos = {};
-      for (const f of effect.fbos || []) fbos[f.name] = { scale: Number(f.scale) || 1 };
+      // Fixed-size buffers (e.g. glitter's 256x256 tile, sampled with repeat) keep their own size: rendering
+      // them at layer size turns a soft, stretched pattern into sharp noise contours.
+      for (const f of effect.fbos || []) fbos[f.name] = { scale: Number(f.scale) || 1, width: Number(f.width) || 0, height: Number(f.height) || 0, repeat: /repeat/i.test(f.uvs || '') };
       const passes = [];
       const instPasses = inst.passes || [];
       for (let i = 0; i < (effect.passes || []).length; i++) {
@@ -1546,12 +1553,12 @@
     initParticleGl() {
       const gl = this.gl;
       // Sprite particles, with WE's refraction path (normal-mapped distortion of what is behind).
-      this.pProg = this.compile('#version 300 es\nin vec3 a_Position; in vec2 a_TexCoord; in vec4 a_Color; in vec2 a_Tan;\nout vec2 v; out vec4 col; out vec2 scr; out vec2 tn;\nvoid main(){ v = a_TexCoord; col = a_Color; tn = a_Tan; scr = vec2(a_Position.x * 0.5 + 0.5, 0.5 - a_Position.y * 0.5); gl_Position = vec4(a_Position, 1.0); }', '#version 300 es\nprecision highp float;\nin vec2 v; in vec4 col; in vec2 scr; in vec2 tn;\nuniform sampler2D t; uniform sampler2D nrm; uniform sampler2D bg; uniform int f; uniform int nf; uniform int refr; uniform float over;\nout vec4 o;\nvoid main(){\n  vec4 s = texture(t, v);\n  if (f == 8) s = vec4(s.rrr, s.g); else if (f == 9) s = vec4(1.0, 1.0, 1.0, s.r);\n  vec4 c = vec4(s.rgb * col.rgb, s.a * col.a);\n  if (refr == 1) {\n    vec4 m = texture(nrm, v); float nx; float ny; float mask;\n    if (nf == 4 || nf == 6 || nf == 7) { nx = m.a * 2.0 - 0.965; ny = m.g * 2.0 - 1.0; mask = m.r; }\n    else if (nf == 8) { nx = m.g * 2.0 - 1.0; ny = m.r * 2.0 - 1.0; mask = 1.0; }\n    else { nx = m.r * 2.0 - 1.0; ny = m.g * 2.0 - 1.0; mask = m.a; }\n    vec2 off = vec2(tn.x * nx, -tn.y * ny) * mask * col.a;\n    c.rgb *= texture(bg, scr + off).rgb;\n  }\n  c.rgb *= over;\n  o = c;\n}');
+      this.pProg = this.compile('#version 300 es\nin vec3 a_Position; in vec2 a_TexCoord; in vec4 a_Color; in vec2 a_Tan;\nout vec2 v; out vec4 col; out vec2 scr; out vec2 tn;\nvoid main(){ v = a_TexCoord; col = a_Color; tn = a_Tan; scr = vec2(a_Position.x * 0.5 + 0.5, 0.5 - a_Position.y * 0.5); gl_Position = vec4(a_Position, 1.0); }', '#version 300 es\nprecision highp float;\nin vec2 v; in vec4 col; in vec2 scr; in vec2 tn;\nuniform sampler2D t; uniform sampler2D nrm; uniform sampler2D bg; uniform int f; uniform int nf; uniform int refr; uniform float over; uniform float ramt;\nout vec4 o;\nvoid main(){\n  vec4 s = texture(t, v);\n  if (f == 8) s = vec4(s.rrr, s.g); else if (f == 9) s = vec4(1.0, 1.0, 1.0, s.r);\n  vec4 c = vec4(s.rgb * col.rgb, s.a * col.a);\n  if (refr == 1) {\n    vec4 m = texture(nrm, v); float nx; float ny; float mask;\n    if (nf == 4 || nf == 6 || nf == 7) { nx = m.a * 2.0 - 0.965; ny = m.g * 2.0 - 1.0; mask = m.r; }\n    else if (nf == 8) { nx = m.g * 2.0 - 1.0; ny = m.r * 2.0 - 1.0; mask = 1.0; }\n    else { nx = m.a * 2.0 - 1.0; ny = m.g * 2.0 - 1.0; mask = m.r; }\n    vec2 off = vec2(nx, -ny) * ramt * mask * col.a;\n    c.rgb *= texture(bg, scr + off).rgb;\n  }\n  c.rgb *= over;\n  o = c;\n}');
       gl.bindAttribLocation(this.pProg, 2, 'a_Color');
       gl.bindAttribLocation(this.pProg, 3, 'a_Tan');
       gl.linkProgram(this.pProg);
       const u = (n) => gl.getUniformLocation(this.pProg, n);
-      this.pU = { t: u('t'), nrm: u('nrm'), bg: u('bg'), f: u('f'), nf: u('nf'), refr: u('refr'), over: u('over') };
+      this.pU = { t: u('t'), nrm: u('nrm'), bg: u('bg'), f: u('f'), nf: u('nf'), refr: u('refr'), over: u('over'), ramt: u('ramt') };
       this.pVao = gl.createVertexArray();
       this.pVbo = gl.createBuffer();
       gl.bindVertexArray(this.pVao);
@@ -1640,7 +1647,9 @@
         const pts = [[cx - ax - bx, cy - ay - by], [cx + ax - bx, cy + ay - by], [cx - ax + bx, cy - ay + by], [cx + ax + bx, cy + ay + by]];
         let uv = [0, 0, tex.uvW || 1, tex.uvH || 1];
         if (tex.frames && tex.frames.length > 1) {
-          const fi = Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
+          // "randomframe": each particle keeps one random frame of the sheet (rain drops, debris...).
+          if (ps.def.animationmode === 'randomframe' && p.rf == null) p.rf = Math.floor(Math.random() * tex.frames.length);
+          const fi = p.rf != null ? p.rf : Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
           const fr = tex.frames[fi];
           uv = [fr.x / tex.tw, fr.y / tex.th, (fr.x + fr.w) / tex.tw, (fr.y + fr.h) / tex.th];
         }
@@ -1664,6 +1673,7 @@
       const refr = !!(l.refract && this.sceneCopy);
       gl.uniform1i(this.pU.refr, refr ? 1 : 0);
       gl.uniform1f(this.pU.over, l.overbright || 1);
+      gl.uniform1f(this.pU.ramt, l.refractAmount ?? 0.05);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, refr ? l.refract.tex : this.white); gl.uniform1i(this.pU.nrm, 1);
       gl.uniform1i(this.pU.nf, refr ? (l.refract.format | 0) : 0);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, refr ? this.sceneCopy.tex : this.white); gl.uniform1i(this.pU.bg, 2);
@@ -1703,7 +1713,9 @@
         const pts = [[nx - ax - bx, ny - ay - by], [nx + ax - bx, ny + ay - by], [nx - ax + bx, ny - ay + by], [nx + ax + bx, ny + ay + by]];
         let uv = [0, 0, tex.uvW || 1, tex.uvH || 1];
         if (tex.frames && tex.frames.length > 1) {
-          const fi = Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
+          // "randomframe": each particle keeps one random frame of the sheet (rain drops, debris...).
+          if (ps.def.animationmode === 'randomframe' && p.rf == null) p.rf = Math.floor(Math.random() * tex.frames.length);
+          const fi = p.rf != null ? p.rf : Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
           const fr = tex.frames[fi];
           uv = [fr.x / tex.tw, fr.y / tex.th, (fr.x + fr.w) / tex.tw, (fr.y + fr.h) / tex.th];
         }
@@ -2124,6 +2136,18 @@
     namedFbo(e, name, w, h) {
       const spec = e.fbos[name];
       if (!spec) return null;
+      if (spec.width > 0 && spec.height > 0) {
+        if (!spec.own) {
+          spec.own = this.fbo(spec.width, spec.height);
+          if (spec.repeat) {
+            const gl = this.gl;
+            gl.bindTexture(gl.TEXTURE_2D, spec.own.tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+          }
+        }
+        return spec.own;
+      }
       const fw = Math.max(1, Math.round(w / spec.scale));
       const fh = Math.max(1, Math.round(h / spec.scale));
       if (!spec.f || spec.f.w !== fw || spec.f.h !== fh) spec.f = this.acquire(fw, fh);
@@ -2299,8 +2323,9 @@
       if (this.adaptFrames < 45) return;
       const cur = this.dynScale ?? 1;
       let next = cur;
-      if (this.costAvg > budget * 0.65 && cur > 0.5) next = Math.max(0.5, cur * 0.85);
-      else if (this.costAvg < budget * 0.25 && cur < 1) next = Math.min(1, cur / 0.9);
+      // Floor at 70%: below that the picture goes visibly soft, which users notice more than a few fps.
+      if (this.costAvg > budget * 0.65 && cur > 0.7) next = Math.max(0.7, cur * 0.88);
+      else if (this.costAvg < budget * 0.4 && cur < 1) next = Math.min(1, cur / 0.88);
       if (next !== cur) { this.dynScale = next; this.adaptFrames = 0; }
     }
 

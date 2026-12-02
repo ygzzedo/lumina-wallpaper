@@ -3,6 +3,8 @@
 const koffi = require('koffi');
 
 const user32 = koffi.load('user32.dll');
+const dwmapi = koffi.load('dwmapi.dll');
+const DwmGetWindowAttribute = dwmapi.func('long __stdcall DwmGetWindowAttribute(intptr_t hwnd, uint32_t attr, _Out_ uint32_t *value, uint32_t size)');
 
 const RECT = koffi.struct('RECT', { left: 'long', top: 'long', right: 'long', bottom: 'long' });
 const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(intptr_t hwnd, intptr_t lParam)');
@@ -194,11 +196,15 @@ function foregroundInfo(ownHwnds = []) {
   if (ownHwnds.includes(fg)) return { kind: 'self' };
   const cls = className(fg);
   if (DESKTOP_CLASSES.has(cls)) return { kind: 'desktop' };
+  // Cloaked windows (suspended store apps, other virtual desktops) can hold the focus unseen.
+  try { const v = [0]; if (DwmGetWindowAttribute(fg, 14 /* DWMWA_CLOAKED */, v, 4) === 0 && v[0]) return { kind: 'desktop' }; } catch { /* no DWM */ }
   const r = {};
   GetWindowRect(fg, r);
   return {
     kind: 'app',
     maximized: !!IsZoomed(fg),
+    // Borderless fullscreen windows (games, video players) have no caption even when zoomed.
+    captioned: (Number(GetWindowLongPtrW(fg, -16)) & 0x00C00000) === 0x00C00000,
     rect: { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top },
   };
 }

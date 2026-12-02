@@ -313,11 +313,15 @@ function evaluateState(displayId, fg, displays = displaysInfo()) {
     if (d && d.id === displayId) {
       const r = fg.rect;
       const covers = r.x <= d.phys.x && r.y <= d.phys.y && r.x + r.width >= d.phys.x + d.phys.width && r.y + r.height >= d.phys.y + d.phys.height;
-      if (covers) level = Math.max(level, LEVEL[s.onFullscreen] || 0);
-      else if (fg.maximized) level = Math.max(level, LEVEL[s.onMaximized] || 0);
+      // A maximized window's rect overhangs the monitor by its invisible 8 px borders, so with an
+      // auto-hidden taskbar it "covers" the screen: that is still a maximized window, not fullscreen.
+      if (fg.maximized && fg.captioned !== false) level = Math.max(level, LEVEL[s.onMaximized] || 0);
+      else if (covers) level = Math.max(level, LEVEL[s.onFullscreen] || 0);
     }
   }
   if (powerMonitor.isOnBatteryPower()) level = Math.max(level, LEVEL[s.onBattery] || 0);
+  // Dev: LUMINA_SURVEY_PLAY keeps wallpapers playing whatever is in front (performance checks).
+  if (process.env.LUMINA_SURVEY_PLAY) level = 0;
   return { paused: s.paused || level >= 2, muted: s.muted || level >= 1, auto: level > 0 };
 }
 
@@ -908,7 +912,7 @@ async function devSceneSurvey(dir) {
     const demos = fs.readdirSync(path.join(we.info.assets, 'effects')).map((n) => path.join(we.info.assets, 'effects', n, 'preview')).filter((d) => fs.existsSync(path.join(d, 'project.json')));
     we.scan(demos);
   }
-  let scenes = we.list().filter((i) => i.type === 'scene' || (process.env.LUMINA_SURVEY_WEB && i.type === 'web'));
+  let scenes = we.list().filter((i) => i.type === 'scene' || (process.env.LUMINA_SURVEY_WEB && i.type === 'web') || (process.env.LUMINA_SURVEY_VIDEO && i.type === 'video'));
   if (process.env.LUMINA_DEMOS_ONLY) scenes = scenes.filter((i) => i.id.endsWith('_preview'));
   if (process.env.LUMINA_ONLY) scenes = scenes.filter((i) => process.env.LUMINA_ONLY.split(',').includes(i.id));
   const report = [];
@@ -922,7 +926,7 @@ async function devSceneSurvey(dir) {
     const onLog = (e, ...args) => logs.push(`${item.id} ${e.message ?? args[1]}`);
     entry.win.webContents.on('console-message', onLog);
     let res = null;
-    if (item.type === 'web') res = { ok: true, stats: { layers: 0, effects: 0, effectsSkipped: 0, skipped: [] } };
+    if (item.type === 'web' || item.type === 'video') res = { ok: true, stats: { layers: 0, effects: 0, effectsSkipped: 0, skipped: [] } };
     for (let i = 0; i < 40 && !res; i++) {
       await wait(250);
       res = await entry.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); if (!c) return null; if (c.dataset.stats) return { ok: true, stats: JSON.parse(c.dataset.stats) }; if (c.dataset.fallback !== undefined) return { ok: false, error: c.dataset.fallback }; return null; })()`);
@@ -940,6 +944,45 @@ async function devSceneSurvey(dir) {
     await wait(Number(process.env.LUMINA_SURVEY_WAIT || 6000));
     await frameProbe('end');
     const img = await entry.win.webContents.capturePage();
+    // LUMINA_SNAPSHOT_FULL: full-resolution capture plus the real render size (sharpness checks).
+    if (process.env.LUMINA_SNAPSHOT_FULL) {
+      fs.writeFileSync(path.join(dir, `${item.id}.full.png`), img.toPNG());
+      // Sharpness: mean luminance gradient at full resolution (higher = crisper).
+      const fb = img.toBitmap(); const fw = img.getSize().width; let gsum = 0; let gn = 0;
+      for (let y = 0; y < img.getSize().height - 1; y += 2) for (let x = 0; x < fw - 1; x += 2) {
+        const o = (y * fw + x) * 4; const L = (p) => fb[p] + fb[p + 1] + fb[p + 2];
+        gsum += Math.abs(L(o) - L(o + 4)) + Math.abs(L(o) - L(o + fw * 4)); gn++;
+      }
+      logs.push(`${item.id} SHARP ${(gsum / gn / 3).toFixed(3)}`);
+      const m = await entry.win.webContents.executeJavaScript(`(async () => { const c = document.querySelector('#stage .layer:last-child'); const s = c && c.__scene; const v = c && c.tagName === 'VIDEO' ? c : null;
+        const f0 = s ? s.frameNo : 0; const q0 = v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : 0;
+        await new Promise((r) => setTimeout(r, 3000));
+        const fps = s ? (s.frameNo - f0) / 3 : v && v.getVideoPlaybackQuality ? (v.getVideoPlaybackQuality().totalVideoFrames - q0) / 3 : null;
+        return { fps, paused: s ? s.paused : v ? v.paused : null, vis: document.visibilityState, win: [innerWidth, innerHeight, devicePixelRatio], tag: c && c.tagName, canvas: c && c.tagName === 'CANVAS' ? [c.width, c.height] : null,
+          scene: s ? { w: s.sceneW, h: s.sceneH, texScale: s.texScale, dynScale: s.dynScale ?? 1, renderScale: s.opts.renderScale, cost: s.costAvg } : null,
+          video: v ? { w: v.videoWidth, h: v.videoHeight, q: v.getVideoPlaybackQuality ? (({ totalVideoFrames, droppedVideoFrames }) => ({ totalVideoFrames, droppedVideoFrames }))(v.getVideoPlaybackQuality()) : null } : null }; })()`).catch((err) => ({ err: err.message }));
+      logs.push(`${item.id} METRICS ${JSON.stringify({ img: img.getSize(), state: entry.state, ...m })}`);
+      // Pacing: intervals between presented frames over 5 s (hitches show as a high p95/max).
+      const pace = await entry.win.webContents.executeJavaScript(`(async () => { const c = document.querySelector('#stage .layer:last-child'); const s = c && c.__scene; const v = c && c.tagName === 'VIDEO' ? c : null;
+        const t = []; const pf = []; const end = performance.now() + 5000;
+        if (s) { const r = s.render.bind(s); s.render = (...a) => { t.push(performance.now()); return r(...a); }; await new Promise((ok) => setTimeout(ok, 5000)); delete s.render; }
+        else if (v && v.requestVideoFrameCallback) { await new Promise((ok) => { const f = (now, md) => { t.push(now); pf.push(md.presentedFrames); if (now < end) v.requestVideoFrameCallback(f); else ok(); }; v.requestVideoFrameCallback(f); setTimeout(ok, 5500); }); }
+        const d = []; for (let i = 1; i < t.length; i++) d.push(t[i] - t[i - 1]); d.sort((a, b) => a - b);
+        const q = (p) => d.length ? +d[Math.min(d.length - 1, Math.floor(d.length * p))].toFixed(1) : null;
+        return { frames: t.length, mean: d.length ? +(d.reduce((a, b) => a + b, 0) / d.length).toFixed(1) : null, p50: q(0.5), p95: q(0.95), max: d.length ? +d[d.length - 1].toFixed(1) : null, over80: d.filter((x) => x > 80).length, presentedFps: pf.length > 1 ? +((pf[pf.length - 1] - pf[0]) / ((t[t.length - 1] - t[0]) / 1000)).toFixed(1) : null }; })()`).catch((err) => ({ err: err.message }));
+      logs.push(`${item.id} PACE ${JSON.stringify(pace)}`);
+      // Motion: mean pixel change between captures 500 ms apart (0 = frozen picture).
+      let prev = null; const motion = [];
+      for (let k = 0; k < 8; k++) {
+        const fr = (await entry.win.webContents.capturePage()).resize({ width: 240 });
+        const bm = fr.toBitmap();
+        if (prev) { let d = 0; for (let j = 0; j < bm.length; j += 4) d += Math.abs(bm[j] - prev[j]) + Math.abs(bm[j + 1] - prev[j + 1]) + Math.abs(bm[j + 2] - prev[j + 2]); motion.push(+(d / (bm.length / 4) / 3).toFixed(2)); }
+        if (k === 0 || k === 7) fs.writeFileSync(path.join(dir, `${item.id}.m${k}.jpg`), fr.toJPEG(85));
+        prev = bm;
+        await wait(500);
+      }
+      logs.push(`${item.id} MOTION ${JSON.stringify(motion)}`);
+    }
     // LUMINA_SNAPSHOT_PNG keeps tiny particles measurable (JPEG smears them).
     if (process.env.LUMINA_SNAPSHOT_PNG) fs.writeFileSync(path.join(dir, `${item.id}.png`), img.resize({ width: 480, quality: 'best' }).toPNG());
     fs.writeFileSync(path.join(dir, `${item.id}.jpg`), img.resize({ width: 480 }).toJPEG(80));

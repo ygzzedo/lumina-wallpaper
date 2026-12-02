@@ -302,9 +302,17 @@
       // Supported: cloning an existing image layer (common in audio-bar scripts) or a model path.
       const scene = this.scene;
       let src = null;
+      // Scripts name assets relative to their own workshop item ('models/bar.json' for
+      // 'models/workshop/<id>/bar.json'), as WE resolves them.
+      const byPath = (p) => {
+        const want = String(p).replace(/\\/g, '/').toLowerCase();
+        const rest = want.replace(/^models\//, '');
+        return scene.layers.find((l) => l.modelPath && l.modelPath.toLowerCase() === want)
+          || scene.layers.find((l) => l.modelPath && /^models\/workshop\/[^/]+\//i.test(l.modelPath) && l.modelPath.toLowerCase().replace(/^models\/workshop\/[^/]+\//, '') === rest);
+      };
       if (def && def.__layer) src = def.__layer;
-      else if (typeof def === 'string') src = scene.layers.find((l) => l.modelPath === def);
-      else if (def && typeof def === 'object' && def.image) src = scene.layers.find((l) => l.modelPath === def.image);
+      else if (typeof def === 'string') src = byPath(def);
+      else if (def && typeof def === 'object' && def.image) src = byPath(def.image);
       if (!src) return this.proxy({ name: 'dummy', kind: 'dummy', origin: [0, 0, 0], scale: [1, 1, 1], angles: [0, 0, 0], size: [0, 0], color: [1, 1, 1], alpha: 0, visible: false, effects: [] });
       const clone = { ...src, effects: [], __proxy: null, scripts: [], origin: src.origin.slice(), scale: src.scale.slice(), angles: src.angles.slice(), color: src.color.slice() };
       if (def && typeof def === 'object' && !def.__layer) {
@@ -474,8 +482,10 @@
     return fontCache.get(key);
   }
 
-  // WE's point size maps to ~5 scene units per point (measured against WE's own rendering).
-  const TEXT_UNITS_PER_POINT = 5;
+  // WE's point size maps to 25/6 scene units of font em per point: the text boxes WE's editor saves
+  // (size = line height + 2 x padding) give em = pointsize x 4.1667 for every font whose box was
+  // left as measured, with the line height taken from the font's own ascent + descent.
+  const TEXT_UNITS_PER_POINT = 25 / 6;
 
   /**
    * Renders a text layer into its texture when the text (or style) changed. Text sits inside the
@@ -497,7 +507,11 @@
     const font = `${px}px "${l.family}", sans-serif`;
     ctx.font = font;
     const lines = text.split('\n');
-    const lineH = px * 1.2;
+    // Line box = the font's ascent + descent (as WE lays text out), baseline at the ascent.
+    const fm = ctx.measureText('Hg');
+    const asc = fm.fontBoundingBoxAscent || px * 0.9;
+    const desc = fm.fontBoundingBoxDescent || px * 0.25;
+    const lineH = asc + desc;
     const textW = Math.max(1, ...lines.map((s) => ctx.measureText(s).width));
     const textH = lineH * lines.length;
     const pad = (l.padding || 0) * k;
@@ -510,13 +524,13 @@
     ctx.font = font;
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.fillStyle = '#fff';
-    ctx.textBaseline = 'middle';
+    ctx.textBaseline = 'alphabetic';
     const ha = l.halign;
     ctx.textAlign = ha === 'left' ? 'left' : ha === 'right' ? 'right' : 'center';
     const x = ha === 'left' ? pad : ha === 'right' ? c.width - pad : c.width / 2;
     const va = l.valign;
     const top = va === 'top' ? pad : va === 'bottom' ? c.height - pad - textH : (c.height - textH) / 2;
-    lines.forEach((s, i) => ctx.fillText(s, x, top + lineH * (i + 0.5)));
+    lines.forEach((s, i) => ctx.fillText(s, x, top + lineH * i + asc));
     if (!l.glTex) l.glTex = scene.newTex(true);
     gl.bindTexture(gl.TEXTURE_2D, l.glTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
