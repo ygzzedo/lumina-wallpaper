@@ -141,7 +141,7 @@ function thumbHtml(i) {
 
 // ================================================================ shell
 
-const NAV = [['sec', 'main'], ['library', 'library'], ['workshop', 'steam'], ['upload', 'upload'], ['sec', 'other'], ['themes', 'palette'], ['customize', 'sliders'], ['settings', 'settings']];
+const NAV = [['sec', 'main'], ['library', 'category'], ['workshop', 'box'], ['upload', 'export'], ['sec', 'other'], ['themes', 'colorfilter'], ['customize', 'setting4'], ['settings', 'setting2']];
 const PAGE_HEAD = {
   library: ['nav.library', 'lib.subtitle'], workshop: ['ws.title', 'ws.subtitle'], upload: ['up.title', 'up.subtitle'],
   themes: ['th.title', 'th.subtitle'], customize: ['cu.title', 'cu.subtitle'], settings: ['st.title', 'st.subtitle'],
