@@ -117,6 +117,7 @@ h1, h2, h3, .brand-name { font-family: "Segoe UI Variable Display", "Segoe UI", 
 .brand-mark rect:last-child { fill: #fff; }
 .brand-name { font-size: 17px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
 .side-toggle { width: 30px; height: 30px; flex: none; border-radius: 9px; border: 0; background: none; color: var(--text-3); display: grid; place-items: center; transition: background .15s, color .15s; }
+.side-search .ico, .side-toggle .ico { width: 17px; height: 17px; stroke-width: 1.5; }
 .side-toggle:hover { color: var(--text); background: var(--panel-2); }
 .side-search { display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 7px 0 12px; border-radius: 11px; cursor: text; border: 1px solid var(--line); background: var(--panel-2); color: var(--text-3); transition: border-color .15s, background .15s; }
 .side-search:hover { border-color: var(--line-2); }
