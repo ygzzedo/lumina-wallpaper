@@ -176,6 +176,8 @@
         isScreensaver: () => false,
         isRunningInEditor: () => false,
         openUserShortcut: () => {},
+        // Declares an asset dependency for packaging; at runtime it just hands the path back.
+        registerAsset: (p) => p,
       };
       this.input = {
         get cursorWorldPosition() { const w = self.pointerWorld(); return new Vec3(w[0], w[1], 0); },
