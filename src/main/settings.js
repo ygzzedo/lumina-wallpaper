@@ -12,7 +12,7 @@ const DEFAULTS = {
   onFullscreen: 'pause',    // other app fullscreen: keep | mute | pause
   startWithWindows: false,
   fps: 30,                  // frame cap for web wallpapers (0 = monitor refresh rate)
-  accent: '#4c8dff',
+  accent: '#7c5cff',
   gridSize: 2,              // 1 small, 2 medium, 3 large
   sort: 'recent',
   samplesInstalled: false,

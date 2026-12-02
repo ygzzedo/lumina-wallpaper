@@ -4,6 +4,11 @@
 
   const pt = {
     'nav.library': 'Biblioteca', 'nav.workshop': 'Workshop', 'nav.upload': 'Enviar', 'nav.themes': 'Temas', 'nav.customize': 'Personalizar', 'nav.settings': 'Configurações',
+    'side.search': 'Pesquisar…', 'nav.sec.main': 'Menu', 'nav.sec.other': 'Outros', 'nav.collapse': 'Recolher menu', 'nav.expand': 'Expandir menu',
+    'lib.subtitle': 'Escolha, ajuste e aplique wallpapers em cada monitor.', 'ws.subtitle': 'Wallpapers da Steam lidos direto das pastas do Wallpaper Engine.',
+    'st.subtitle': 'Reprodução, desempenho, áudio e integração com o Windows.', 'np.title': 'Tocando agora', 'dd.sort': 'Ordenar', 'dd.source': 'Origem',
+    'promo.we.title': 'Wallpaper Engine', 'promo.we.body': '{n} wallpapers compatíveis encontrados na sua Steam.', 'promo.we.cta': 'Explorar Workshop',
+    'promo.up.title': 'Crie o seu wallpaper', 'promo.up.body': 'Transforme vídeos, imagens, GIFs ou páginas em wallpapers animados.', 'promo.up.cta': 'Enviar wallpaper', 'promo.hide': 'Ocultar',
     'common.ok': 'OK', 'common.cancel': 'Cancelar', 'common.remove': 'Remover', 'common.folder': 'Pasta', 'common.delete': 'Excluir', 'common.reset': 'Restaurar padrões',
     'common.close': 'Fechar', 'common.continue': 'Continuar', 'common.back': 'Voltar', 'common.import': 'Importar', 'common.browse': 'Procurar…', 'common.all': 'Todos',
     'type.video': 'Vídeo', 'type.image': 'Imagem', 'type.web': 'Web', 'type.scene': 'Cena',
@@ -89,6 +94,11 @@
 
   const en = {
     'nav.library': 'Library', 'nav.workshop': 'Workshop', 'nav.upload': 'Upload', 'nav.themes': 'Themes', 'nav.customize': 'Customize', 'nav.settings': 'Settings',
+    'side.search': 'Search…', 'nav.sec.main': 'Menu', 'nav.sec.other': 'Other', 'nav.collapse': 'Collapse sidebar', 'nav.expand': 'Expand sidebar',
+    'lib.subtitle': 'Pick, tune and apply wallpapers on each monitor.', 'ws.subtitle': 'Steam wallpapers read straight from your Wallpaper Engine folders.',
+    'st.subtitle': 'Playback, performance, audio and Windows integration.', 'np.title': 'Now playing', 'dd.sort': 'Sort', 'dd.source': 'Source',
+    'promo.we.title': 'Wallpaper Engine', 'promo.we.body': '{n} compatible wallpapers found in your Steam library.', 'promo.we.cta': 'Explore Workshop',
+    'promo.up.title': 'Make your own', 'promo.up.body': 'Turn videos, images, GIFs or web pages into animated wallpapers.', 'promo.up.cta': 'Upload wallpaper', 'promo.hide': 'Hide',
     'common.ok': 'OK', 'common.cancel': 'Cancel', 'common.remove': 'Remove', 'common.folder': 'Folder', 'common.delete': 'Delete', 'common.reset': 'Restore defaults',
     'common.close': 'Close', 'common.continue': 'Continue', 'common.back': 'Back', 'common.import': 'Import', 'common.browse': 'Browse…', 'common.all': 'All',
     'type.video': 'Video', 'type.image': 'Image', 'type.web': 'Web', 'type.scene': 'Scene',
@@ -174,6 +184,11 @@
 
   const es = {
     'nav.library': 'Biblioteca', 'nav.workshop': 'Workshop', 'nav.upload': 'Subir', 'nav.themes': 'Temas', 'nav.customize': 'Personalizar', 'nav.settings': 'Ajustes',
+    'side.search': 'Buscar…', 'nav.sec.main': 'Menú', 'nav.sec.other': 'Otros', 'nav.collapse': 'Contraer menú', 'nav.expand': 'Expandir menú',
+    'lib.subtitle': 'Elige, ajusta y aplica fondos en cada monitor.', 'ws.subtitle': 'Fondos de Steam leídos directamente de tus carpetas de Wallpaper Engine.',
+    'st.subtitle': 'Reproducción, rendimiento, audio e integración con Windows.', 'np.title': 'Reproduciendo', 'dd.sort': 'Ordenar', 'dd.source': 'Origen',
+    'promo.we.title': 'Wallpaper Engine', 'promo.we.body': '{n} fondos compatibles encontrados en tu Steam.', 'promo.we.cta': 'Explorar Workshop',
+    'promo.up.title': 'Crea el tuyo', 'promo.up.body': 'Convierte vídeos, imágenes, GIF o páginas web en fondos animados.', 'promo.up.cta': 'Subir fondo', 'promo.hide': 'Ocultar',
     'common.ok': 'OK', 'common.cancel': 'Cancelar', 'common.remove': 'Quitar', 'common.folder': 'Carpeta', 'common.delete': 'Eliminar', 'common.reset': 'Restaurar valores',
     'common.close': 'Cerrar', 'common.continue': 'Continuar', 'common.back': 'Volver', 'common.import': 'Importar', 'common.browse': 'Buscar…', 'common.all': 'Todos',
     'type.video': 'Vídeo', 'type.image': 'Imagen', 'type.web': 'Web', 'type.scene': 'Escena',

@@ -7,27 +7,36 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="app" id="app">
-  <header class="titlebar">
-    <div class="brand" aria-label="Lumina">
-      <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="5" width="12" height="12" rx="2"/><rect x="6" y="2" width="12" height="12" rx="2"/></svg>
-      <span class="brand-name">LUMINA</span>
+<div class="app" id="app" data-side="full">
+  <aside class="side" id="side">
+    <div class="side-head">
+      <div class="brand" aria-label="Lumina">
+        <span class="brand-mark"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="5" width="12" height="12" rx="2"/><rect x="6" y="2" width="12" height="12" rx="2"/></svg></span>
+        <span class="brand-name">Lumina</span>
+      </div>
+      <button class="side-toggle" id="sideToggle" data-action="toggleSide"><span class="icon" data-icon="sidebar"></span></button>
     </div>
-    <div class="titlebar-spacer"></div>
-    <button class="display-picker" id="displayPicker"></button>
-    <div class="window-controls">
-      <button data-win="minimize" data-i18n-title="common.close"><span class="icon" data-icon="minus"></span></button>
-      <button data-win="maximize"><span class="icon" data-icon="square"></span></button>
-      <button data-win="close" class="close"><span class="icon" data-icon="x"></span></button>
-    </div>
-  </header>
+    <label class="side-search" id="sideSearch">
+      <span class="icon" data-icon="search"></span>
+      <input id="search" type="search" autocomplete="off" spellcheck="false">
+      <span class="keys" aria-hidden="true"><kbd>Ctrl</kbd><kbd>F</kbd></span>
+    </label>
+    <nav class="nav" id="rail"></nav>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
 
-  <div class="shell">
-    <nav class="rail" id="rail"></nav>
+  <div class="main">
+    <header class="header">
+      <div class="head-title" id="headTitle"></div>
+      <div class="head-actions" id="headActions"></div>
+      <div class="window-controls">
+        <button data-win="minimize"><span class="icon" data-icon="minus"></span></button>
+        <button data-win="maximize"><span class="icon" data-icon="square"></span></button>
+        <button data-win="close" class="close"><span class="icon" data-icon="x"></span></button>
+      </div>
+    </header>
     <main class="page" id="page"></main>
   </div>
-
-  <footer class="statusbar" id="statusbar"></footer>
 </div>
 
 <div class="popover" id="displayPopover" hidden></div>

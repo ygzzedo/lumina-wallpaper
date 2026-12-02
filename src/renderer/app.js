@@ -6,13 +6,14 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 const TYPES = ['video', 'image', 'web', 'scene'];
 const TYPE_ICON = { video: 'film', image: 'image', web: 'globe', scene: 'layers' };
-const ACCENTS = ['#3d8bfd', '#8b5cf6', '#e2487c', '#f07b2a', '#2fb36d', '#14a5a5', '#d6a419', '#e5484d', '#9aa4b2'];
+const ACCENTS = ['#7c5cff', '#3d8bfd', '#8b5cf6', '#e2487c', '#f07b2a', '#2fb36d', '#14a5a5', '#d6a419', '#e5484d', '#9aa4b2'];
+// [background, sidebar, card, line] — the theme previews only.
 const THEMES = {
-  graphite: ['#121314', '#0c0d0e', '#1d1f22', '#32363b'],
-  midnight: ['#0d111c', '#090c15', '#161c2f', '#2a344d'],
-  slate: ['#171b1f', '#111418', '#21272d', '#374049'],
-  amoled: ['#000000', '#000000', '#0d0d0d', '#262626'],
-  light: ['#f2f2f0', '#e7e7e4', '#fbfbfa', '#cbcac4'],
+  graphite: ['#09090c', '#0e0e12', '#1a1a21', '#2b2b36'],
+  midnight: ['#060a18', '#0a1024', '#13203f', '#24345f'],
+  slate: ['#111418', '#151a1f', '#1f252c', '#343d47'],
+  amoled: ['#000000', '#000000', '#0e0e0e', '#262626'],
+  light: ['#f1f1f6', '#fbfbfd', '#ffffff', '#d3d3de'],
   contrast: ['#000000', '#000000', '#0a0a0a', '#c4c4c4'],
 };
 const GRID_MIN = { 1: '160px', 2: '210px', 3: '290px' };
@@ -83,7 +84,7 @@ function applyAppearance() {
   root.dataset.density = s.density || 'comfortable';
   root.dataset.motion = s.reduceMotion ? 'reduced' : 'full';
   root.lang = S.language;
-  root.style.setProperty('--accent', s.accent || '#3d8bfd');
+  root.style.setProperty('--accent', s.accent || '#7c5cff');
   root.style.setProperty('--card-min', GRID_MIN[s.gridSize] || GRID_MIN[2]);
   document.body.style.zoom = String(s.uiScale || 1);
   document.body.classList.toggle('no-titles', s.showCardTitles === false);
@@ -138,46 +139,76 @@ function thumbHtml(i) {
 
 // ================================================================ shell
 
-const NAV = [['library', 'library'], ['workshop', 'steam'], ['upload', 'upload'], 'sep', ['themes', 'palette'], ['customize', 'sliders'], ['settings', 'settings']];
+const NAV = [['sec', 'main'], ['library', 'library'], ['workshop', 'steam'], ['upload', 'upload'], ['sec', 'other'], ['themes', 'palette'], ['customize', 'sliders'], ['settings', 'settings']];
+const PAGE_HEAD = {
+  library: ['nav.library', 'lib.subtitle'], workshop: ['ws.title', 'ws.subtitle'], upload: ['up.title', 'up.subtitle'],
+  themes: ['th.title', 'th.subtitle'], customize: ['cu.title', 'cu.subtitle'], settings: ['st.title', 'st.subtitle'],
+};
 
-function renderRail() {
-  $('#rail').innerHTML = NAV.map((n) => {
-    if (n === 'sep') return '<div class="rail-sep"></div>';
-    const [id, ico] = n;
-    const count = id === 'library' ? `<span class="count">${S.items.length}</span>` : '';
-    return `<button class="rail-item ${ui.page === id ? 'on' : ''}" data-nav="${id}" title="${esc(t('nav.' + id))}">${icon(ico)}<span class="txt">${esc(t('nav.' + id))}</span>${count}</button>`;
-  }).join('') + `<div class="rail-foot">Lumina ${esc(S.version)}<br>${esc(CREATOR)}</div>`;
+// Sidebar width: the user's choice (kept per machine), otherwise compact on narrow windows.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+};
+function sideMode() { return store.get('lumina.side') || (innerWidth < 1120 ? 'mini' : 'full'); }
+function applySide() {
+  const mini = sideMode() === 'mini';
+  $('#app').dataset.side = mini ? 'mini' : 'full';
+  $('#sideToggle').title = t(mini ? 'nav.expand' : 'nav.collapse');
 }
 
-function renderTitlebar() {
+function renderRail() {
+  const we = S.we || {};
+  $('#rail').innerHTML = NAV.map(([id, ico]) => {
+    if (id === 'sec') return `<div class="nav-sec"><span>${esc(t('nav.sec.' + ico))}</span></div>`;
+    const n = id === 'library' ? S.items.length : id === 'workshop' && we.found ? we.count : 0;
+    const count = n ? `<span class="count">${n}</span>` : '';
+    return `<button class="nav-item ${ui.page === id ? 'on' : ''}" data-nav="${id}" title="${esc(t('nav.' + id))}">${icon(ico)}<span class="txt">${esc(t('nav.' + id))}</span>${count}</button>`;
+  }).join('');
+}
+
+function renderHeader() {
+  const [tk, sk] = PAGE_HEAD[ui.page] || PAGE_HEAD.library;
+  $('#headTitle').innerHTML = `<h1>${esc(t(tk))}</h1><p>${esc(t(sk))}</p>`;
   const d = displayById(ui.display);
-  $('#displayPicker').innerHTML = `${icon('monitor')}<span>${esc(displayLabel(d))}</span><span class="sub">${esc(d ? d.resolution : '')}</span>${icon('chevron')}`;
-  $('#displayPicker').title = t('display.title');
+  $('#headActions').innerHTML = `
+    <button class="dd" id="displayPicker" title="${esc(t('display.title'))}">${icon('monitor')}<span class="v">${esc(displayLabel(d))}</span><span class="sub">${esc(d ? d.resolution : '')}</span>${icon('chevron')}</button>
+    <button class="btn" data-action="cancel" title="${esc(t('bar.cancelHint'))}">${esc(t('common.cancel'))}</button>
+    <button class="btn primary" data-action="ok" title="${esc(t('bar.okHint'))}">${icon('check')}${esc(t('common.ok'))}</button>`;
   const titles = { minimize: '—', maximize: '', close: t('common.close') };
   for (const b of document.querySelectorAll('[data-win]')) b.title = titles[b.dataset.win] || '';
 }
 
+// Sidebar footer: a suggestion card (Workshop or upload) and the "now playing" card with the transport.
 function renderStatus() {
   const d = displayById(ui.display);
   const cur = d && item(S.assignments[d.id]);
   const st = S.settings;
+  const we = S.we || {};
+  const viaWe = we.found && we.count > 0;
+  const promo = store.get('lumina.promo') === 'hidden' ? '' : `
+    <div class="promo">
+      <button class="icon-btn promo-x" data-action="hidePromo" title="${esc(t('promo.hide'))}">${icon('x')}</button>
+      <span class="promo-ico">${icon(viaWe ? 'steam' : 'sparkle')}</span>
+      <strong>${esc(t(viaWe ? 'promo.we.title' : 'promo.up.title'))}</strong>
+      <p>${esc(t(viaWe ? 'promo.we.body' : 'promo.up.body', { n: we.count }))}</p>
+      <button class="btn primary wide" data-nav="${viaWe ? 'workshop' : 'upload'}">${esc(t(viaWe ? 'promo.we.cta' : 'promo.up.cta'))}</button>
+    </div>`;
   const th = cur && cur.previewUrl ? `style="background-image:url('${esc(cur.previewUrl)}')"` : '';
-  $('#statusbar').innerHTML = `
+  $('#sideFoot').innerHTML = `${promo}
     <div class="np">
-      <span class="th" ${th}></span>
-      <span class="txt">
-        <span class="l1">${esc(displayLabel(d))}${st.paused ? ` · <span class="paused">${esc(t('bar.paused'))}</span>` : ''}</span>
-        <span class="l2">${cur ? esc(cur.title) : `<span style="color:var(--text-3)">${esc(t('bar.nothing'))}</span>`}</span>
-      </span>
-    </div>
-    <div class="transport">
-      <button class="icon-btn ${st.paused ? 'on' : ''}" data-action="togglePause" title="${esc(st.paused ? t('bar.resume') : t('bar.pause'))}">${icon(st.paused ? 'play' : 'pause')}</button>
-      <button class="icon-btn ${st.muted ? 'on' : ''}" data-action="toggleMute" title="${esc(st.muted ? t('bar.unmute') : t('bar.mute'))}">${icon(st.muted || st.masterVolume === 0 ? 'volumeX' : 'volume')}</button>
-      <input type="range" id="masterVolume" min="0" max="100" step="1" value="${st.masterVolume}" title="${esc(t('bar.volume'))}">
-    </div>
-    <div class="okbar">
-      <button class="btn" data-action="cancel" title="${esc(t('bar.cancelHint'))}">${esc(t('common.cancel'))}</button>
-      <button class="btn primary" data-action="ok" title="${esc(t('bar.okHint'))}">${esc(t('common.ok'))}</button>
+      <div class="np-top">
+        <span class="th" ${th} title="${esc(cur ? cur.title : t('bar.nothing'))}"></span>
+        <span class="txt">
+          <span class="l1">${esc(displayLabel(d))}${st.paused ? ` · <span class="paused">${esc(t('bar.paused'))}</span>` : ` · ${esc(t('np.title'))}`}</span>
+          <span class="l2">${cur ? esc(cur.title) : `<span class="none">${esc(t('bar.nothing'))}</span>`}</span>
+        </span>
+      </div>
+      <div class="transport">
+        <button class="icon-btn ${st.paused ? 'on' : ''}" data-action="togglePause" title="${esc(st.paused ? t('bar.resume') : t('bar.pause'))}">${icon(st.paused ? 'play' : 'pause')}</button>
+        <button class="icon-btn mute ${st.muted ? 'on' : ''}" data-action="toggleMute" title="${esc(st.muted ? t('bar.unmute') : t('bar.mute'))}">${icon(st.muted || st.masterVolume === 0 ? 'volumeX' : 'volume')}</button>
+        <input type="range" id="masterVolume" min="0" max="100" step="1" value="${st.masterVolume}" title="${esc(t('bar.volume'))}">
+      </div>
     </div>`;
   fillRange($('#masterVolume'));
 }
@@ -189,8 +220,10 @@ function renderAll() {
   if (!ui.selected) ui.selected = S.assignments[ui.display] || null;
   $('#dropTitle').textContent = t('drop.title');
   $('#dropBody').textContent = t('drop.body');
+  $('#search').placeholder = t('side.search');
+  if ($('#search').value !== ui.query) $('#search').value = ui.query;
+  applySide();
   renderRail();
-  renderTitlebar();
   renderPage();
   renderStatus();
   renderOnboarding();
@@ -199,6 +232,7 @@ function renderAll() {
 function renderPage() {
   const page = $('#page');
   page.className = `page ${ui.page === 'library' ? '' : 'scroll'}`;
+  renderHeader();
   ({ library: renderLibrary, workshop: renderWorkshop, upload: renderUpload, themes: renderThemes, customize: renderCustomize, settings: renderSettings }[ui.page] || renderLibrary)();
 }
 
@@ -239,12 +273,12 @@ function renderLibrary() {
   const page = $('#page');
   if (!$('.lib', page)) {
     page.innerHTML = `<div class="lib">
-      <div class="lib-main">
+      <section class="lib-main glass">
         <div class="toolbar" id="libToolbar"></div>
-        <div class="tagbar" id="tagbar" hidden></div>
+        <div class="subbar"><div class="tagbar" id="tagbar" hidden></div><div class="dds" id="libDd"></div></div>
         <div class="grid-scroll" id="gridScroll"><div class="grid" id="grid"></div><div class="empty" id="empty" hidden></div></div>
-      </div>
-      <aside class="inspector" id="inspector"></aside>
+      </section>
+      <aside class="inspector glass" id="inspector"></aside>
     </div>`;
     ui.previewKey = null;
   }
@@ -258,17 +292,15 @@ function renderToolbar() {
   for (const i of S.items) counts[i.type]++;
   const hasWe = S.items.some((i) => i.source === 'we');
   const st = S.settings;
-  const focused = document.activeElement && document.activeElement.id === 'search';
   $('#libToolbar').innerHTML = `
-    <label class="search">${icon('search')}<input id="search" type="search" placeholder="${esc(t('lib.search'))}" value="${esc(ui.query)}" autocomplete="off" spellcheck="false"></label>
-    <div class="seg">${['all', ...TYPES].filter((k) => k === 'all' || counts[k]).map((k) => `<button class="${ui.type === k ? 'on' : ''}" data-type="${k}">${esc(k === 'all' ? t('common.all') : t('type.' + k))}</button>`).join('')}</div>
-    ${hasWe ? `<select id="sourceSel">${['all', 'lumina', 'we'].map((k) => `<option value="${k}" ${ui.source === k ? 'selected' : ''}>${esc(t('source.' + k))}</option>`).join('')}</select>` : ''}
-    <button class="chip ${ui.inUseOnly ? 'on' : ''}" data-action="toggleInUse">${esc(t('lib.inUse'))}</button>
+    <div class="pills">${['all', ...TYPES].filter((k) => k === 'all' || counts[k]).map((k) => `<button class="pill ${ui.type === k ? 'on' : ''}" data-type="${k}">${esc(k === 'all' ? t('common.all') : t('type.' + k))}<span class="n">${counts[k]}</span></button>`).join('')}
+      <button class="pill ${ui.inUseOnly ? 'on' : ''}" data-action="toggleInUse">${icon('monitor')}${esc(t('lib.inUse'))}</button></div>
     <span class="spacer"></span>
+    <button class="icon-btn solid" data-action="import" title="${esc(t('lib.import'))}">${icon('plus')}</button>`;
+  $('#libDd').innerHTML = `
     <span class="count" id="libCount"></span>
-    <select id="sort">${['recent', 'title', 'type', 'size'].map((k) => `<option value="${k}" ${st.sort === k ? 'selected' : ''}>${esc(t('sort.' + k))}</option>`).join('')}</select>
-    <button class="icon-btn" data-action="import" title="${esc(t('lib.import'))}">${icon('plus')}</button>`;
-  if (focused) { const s = $('#search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+    ${hasWe ? `<label class="dd sm" title="${esc(t('dd.source'))}">${icon('filter')}<select id="sourceSel">${['all', 'lumina', 'we'].map((k) => `<option value="${k}" ${ui.source === k ? 'selected' : ''}>${esc(t('source.' + k))}</option>`).join('')}</select></label>` : ''}
+    <label class="dd sm" title="${esc(t('dd.sort'))}">${icon('sort')}<select id="sort">${['recent', 'title', 'type', 'size'].map((k) => `<option value="${k}" ${st.sort === k ? 'selected' : ''}>${esc(t('sort.' + k))}</option>`).join('')}</select></label>`;
 
   const tags = new Map();
   for (const i of S.items) for (const tg of i.tags) tags.set(tg, (tags.get(tg) || 0) + 1);
@@ -429,7 +461,6 @@ function renderWorkshop() {
   const mig = ui.migration;
   const found = mig && mig.found !== false && mig.data;
   $('#page').innerHTML = `<div class="content">
-    <div class="page-head"><h1>${esc(t('ws.title'))}</h1></div>
     <div class="group">
       <div class="ws-status">
         <span class="num">${we.count || 0}</span>
@@ -475,7 +506,6 @@ function renderUpload() {
     else previewInner = `<img src="${esc(f.url)}" alt="">`;
   }
   $('#page').innerHTML = `<div class="content" style="max-width:1000px">
-    <div class="page-head"><h1>${esc(t('up.title'))}</h1><p>${esc(t('up.subtitle'))}</p></div>
     <div class="up">
       <div>
         <div class="dropzone" id="upDrop">${previewInner}</div>
@@ -505,7 +535,6 @@ function renderUpload() {
 function renderThemes() {
   const s = S.settings;
   $('#page').innerHTML = `<div class="content">
-    <div class="page-head"><h1>${esc(t('th.title'))}</h1><p>${esc(t('th.subtitle'))}</p></div>
     <div class="group"><div class="themes">${Object.entries(THEMES).map(([k, [bg, rail, panel, line]]) => `
       <button class="theme-card ${s.theme === k ? 'on' : ''}" data-theme-pick="${k}" style="--m-bg:${bg};--m-rail:${rail};--m-panel:${panel};--m-line:${line}">
         <span class="mock"><span class="r"><i></i><i></i><i></i><i></i></span><span class="m"><i></i><i></i><i></i><i></i><i></i><i></i></span></span>
@@ -535,7 +564,6 @@ function rowSeg(id, label, sub, options, value) {
 function renderCustomize() {
   const s = S.settings;
   $('#page').innerHTML = `<div class="content">
-    <div class="page-head"><h1>${esc(t('cu.title'))}</h1><p>${esc(t('cu.subtitle'))}</p></div>
     <div class="group">
       ${rowSelect('language', t('cu.language'), '', [['auto', t('cu.languageAuto')], ...LuminaI18n.LANGUAGES], s.language)}
       ${rowSeg('uiScale', t('cu.scale'), '', [['0.9', '90%'], ['1', '100%'], ['1.1', '110%'], ['1.25', '125%']], s.uiScale)}
@@ -554,7 +582,6 @@ function renderSettings() {
   const s = S.settings;
   const beh = [['keep', t('beh.keep')], ['mute', t('beh.mute')], ['pause', t('beh.pause')]];
   $('#page').innerHTML = `<div class="content">
-    <div class="page-head"><h1>${esc(t('st.title'))}</h1></div>
     <div class="group"><div class="group-head">${icon('play')}<h2>${esc(t('st.playback'))}</h2></div>
       ${rowSelect('onFocused', t('st.focused'), '', beh, s.onFocused)}
       ${rowSelect('onMaximized', t('st.maximized'), '', beh, s.onMaximized)}
@@ -595,7 +622,7 @@ function renderOnboarding() {
   box.hidden = false;
   const step = ui.onb.migrateOffer ? 3 : ui.onb.step;
   const side = `<div class="onb-side">
-    <div class="brand"><svg class="brand-mark" viewBox="0 0 20 20"><rect x="2" y="5" width="12" height="12" rx="2"/><rect x="6" y="2" width="12" height="12" rx="2"/></svg><span class="brand-name">LUMINA</span></div>
+    <div class="brand"><span class="brand-mark"><svg viewBox="0 0 20 20"><rect x="2" y="5" width="12" height="12" rx="2"/><rect x="6" y="2" width="12" height="12" rx="2"/></svg></span><span class="brand-name">Lumina</span></div>
     <h1>${esc(t('onb.welcome'))}</h1>
     <p>${esc(t('onb.lead'))}</p>
     <p>${esc(t('onb.about'))}</p>
@@ -702,7 +729,9 @@ const actions = {
   import: async () => reportImport(await run(() => api.importFiles())),
   importFolder: async () => reportImport(await run(() => api.importFolder())),
   openLibrary: () => run(() => api.openLibrary()),
-  clearFilters: () => { Object.assign(ui, { query: '', type: 'all', source: 'all', tag: null, inUseOnly: false }); renderLibrary(); },
+  clearFilters: () => { Object.assign(ui, { query: '', type: 'all', source: 'all', tag: null, inUseOnly: false }); $('#search').value = ''; renderLibrary(); },
+  toggleSide: () => { store.set('lumina.side', sideMode() === 'mini' ? 'full' : 'mini'); applySide(); },
+  hidePromo: () => { store.set('lumina.promo', 'hidden'); renderStatus(); },
   toggleInUse: () => { ui.inUseOnly = !ui.inUseOnly; renderToolbar(); renderGrid(); },
   applyHere: (id = ui.selected) => run(() => api.apply(id, ui.display)),
   applyAll: (id = ui.selected) => run(() => api.apply(id, 'all'), t('toast.appliedAll')),
@@ -845,6 +874,8 @@ function bind() {
     if (!tg.closest('#displayPopover') && !tg.closest('#displayPicker')) $('#displayPopover').hidden = true;
     if (!tg.closest('#ctxmenu')) $('#ctxmenu').hidden = true;
 
+    // The compact sidebar has no room for the search field: clicking its icon opens the sidebar.
+    if (tg.closest('#sideSearch') && $('#app').dataset.side === 'mini') { store.set('lumina.side', 'full'); applySide(); $('#search').focus(); return; }
     const nav = tg.closest('[data-nav]');
     if (nav) { ui.page = nav.dataset.nav; renderRail(); renderPage(); return; }
     const act = tg.closest('[data-action]');
@@ -936,7 +967,10 @@ function bind() {
   document.addEventListener('input', (e) => {
     const tg = e.target;
     if (tg.type === 'range') fillRange(tg);
-    if (tg.id === 'search') { ui.query = tg.value; renderGrid(); }
+    if (tg.id === 'search') {
+      ui.query = tg.value;
+      if (ui.page === 'library') renderGrid(); else { ui.page = 'library'; renderRail(); renderPage(); }
+    }
     if (tg.id === 'pVolume') { $('#pVolumeVal').textContent = `${tg.value}%`; setProp(ui.selected, { volume: Number(tg.value) }, true); }
     if (tg.id === 'pRate') { $('#pRateVal').textContent = `${Number(tg.value).toFixed(2)}×`; setProp(ui.selected, { rate: Number(tg.value) }, true); }
     if (tg.dataset.weprop && (tg.type === 'range' || tg.type === 'color')) {
@@ -960,7 +994,14 @@ function bind() {
       return;
     }
     if (e.key === 'Escape') { closePopovers(); closeModal(); return; }
-    if (e.ctrlKey && e.key.toLowerCase() === 'f') { e.preventDefault(); ui.page = 'library'; renderAll(); $('#search')?.focus(); return; }
+    if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      if ($('#app').dataset.side === 'mini') { store.set('lumina.side', 'full'); applySide(); }
+      if (ui.page !== 'library') { ui.page = 'library'; renderRail(); renderPage(); }
+      $('#search').focus();
+      $('#search').select();
+      return;
+    }
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tg.tagName) || !$('#modal').hidden || !$('#onboard').hidden) return;
     if (ui.page !== 'library') return;
     if (e.key === 'Delete' && ui.selected && item(ui.selected)?.source !== 'we') actions.delete();
@@ -1004,6 +1045,7 @@ function bind() {
     if (first || !ui.opened) ui.opened = { ...s.assignments };
     renderAll();
   });
+  window.addEventListener('resize', () => { if (S) applySide(); });
   api.onMaximized((m) => { const b = $('[data-win="maximize"]'); if (b) b.innerHTML = icon(m ? 'restore' : 'square'); });
   api.onVisible((v) => { ui.visible = v; ui.previewKey = null; renderInspector(); });
 }
