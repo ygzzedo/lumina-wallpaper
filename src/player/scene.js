@@ -656,6 +656,15 @@
         if (!ortho) warn('cena com câmera em perspectiva: renderizando como 2D');
       }
       this.clear = V.vec(g.clearcolor, 3, [0, 0, 0]);
+      // Scene bloom (WE's LDR pipeline: threshold at 1/4, separable blur at 1/8, added on top).
+      // HDR scenes bloom what goes above 1.0; this renderer is 8-bit, so their HDR settings are
+      // mapped to a lower LDR threshold (approximation).
+      const hdr = V.bool(g.hdr, false);
+      this.bloom = V.bool(g.bloom, false) ? {
+        strength: hdr ? V.num(g.bloomhdrstrength, 2) * 0.6 : V.num(g.bloomstrength, 2),
+        threshold: hdr ? Math.min(0.95, Math.max(0.3, V.num(g.bloomhdrthreshold, 1) * 0.75)) : Math.min(0.999, V.num(g.bloomthreshold, 0.65)),
+        tint: V.vec(g.bloomtint, 3, [1, 1, 1]),
+      } : null;
       // Perspective distance for depth-placed particles (WE: fov over the scene height).
       this.camDist = (this.sceneH / 2) / Math.tan(((V.num(g.fov, 50) || 50) * Math.PI) / 360);
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1468,7 +1477,65 @@
       this.target(null);
       this.drawBasic(this.sceneFbo.tex);
       this.quad([[-1, -1], [1, -1], [-1, 1], [1, 1]], [[0, 0], [1, 0], [0, 1], [1, 1]]);
+      if (this.bloom && this.bloom.strength > 0) this.applyBloom();
       this.dirty = false;
+    }
+
+    applyBloom() {
+      const gl = this.gl;
+      const W = this.canvas.width; const H = this.canvas.height;
+      let B = this.bloomFbos;
+      if (!B || B.w !== W || B.h !== H) {
+        if (B) { this.freeFbo(B.q); this.freeFbo(B.e1); this.freeFbo(B.e2); }
+        const qw = Math.max(1, Math.round(W / 4)); const qh = Math.max(1, Math.round(H / 4));
+        const ew = Math.max(1, Math.round(W / 8)); const eh = Math.max(1, Math.round(H / 8));
+        B = this.bloomFbos = { w: W, h: H, q: this.fbo(qw, qh), e1: this.fbo(ew, eh), e2: this.fbo(ew, eh) };
+      }
+      if (!this.bloomProg) {
+        const W13 = '0.006299, 0.017298, 0.039533, 0.075189, 0.119007, 0.156756, 0.171834, 0.156756, 0.119007, 0.075189, 0.039533, 0.017298, 0.006299';
+        this.bloomProg = this.compile(
+          '#version 300 es\nin vec3 a_Position; in vec2 a_TexCoord; out vec2 v; void main(){ v = a_TexCoord; gl_Position = vec4(a_Position, 1.0); }',
+          '#version 300 es\nprecision highp float; precision highp int; in vec2 v; uniform sampler2D t; uniform int mode; uniform vec2 texel; uniform vec2 dir; uniform float strength; uniform float threshold; uniform vec3 tint; out vec4 o;\n'
+          + 'const float w[13] = float[13](' + W13 + ');\n'
+          + 'void main(){\n'
+          + '  if (mode == 0) {\n'
+          + '    vec3 a = (texture(t, v - texel).rgb + texture(t, v + texel).rgb + texture(t, v + vec2(-texel.x, texel.y)).rgb + texture(t, v + vec2(texel.x, -texel.y)).rgb) * 0.25;\n'
+          + '    float sc = max(max(a.x, a.y), a.z); a *= clamp(sc - threshold, 0.0, 1.0);\n'
+          + '    float g = dot(vec3(0.2989, 0.5870, 0.1140), a); a = -g + a * 2.0;\n'
+          + '    o = vec4(max(vec3(0.0), a * strength * tint), 1.0);\n'
+          + '  } else if (mode == 1) {\n'
+          + '    vec3 a = vec3(0.0); for (int i = 0; i < 13; i++) a += texture(t, v + dir * float(i - 6)).rgb * w[i];\n'
+          + '    o = vec4(a, 1.0);\n'
+          + '  } else { o = vec4(texture(t, v).rgb, 1.0); }\n'
+          + '}');
+        const U = (n) => gl.getUniformLocation(this.bloomProg, n);
+        this.bloomU = { t: U('t'), mode: U('mode'), texel: U('texel'), dir: U('dir'), strength: U('strength'), threshold: U('threshold'), tint: U('tint') };
+      }
+      const U = this.bloomU;
+      const full = [[-1, -1], [1, -1], [-1, 1], [1, 1]]; const uv = [[0, 0], [1, 0], [0, 1], [1, 1]];
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.bloomProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(U.t, 0);
+      // 1) bright pass at 1/4
+      this.target(B.q);
+      gl.bindTexture(gl.TEXTURE_2D, this.sceneFbo.tex);
+      gl.uniform1i(U.mode, 0);
+      gl.uniform2f(U.texel, 1 / W, 1 / H);
+      gl.uniform1f(U.strength, this.bloom.strength); gl.uniform1f(U.threshold, this.bloom.threshold);
+      gl.uniform3fv(U.tint, this.bloom.tint);
+      this.quad(full, uv);
+      // 2-3) separable 13-tap blur at 1/8 (8 full-resolution pixels per tap, as in WE)
+      gl.uniform1i(U.mode, 1);
+      this.target(B.e1); gl.bindTexture(gl.TEXTURE_2D, B.q.tex); gl.uniform2f(U.dir, 8 / W, 0); this.quad(full, uv);
+      this.target(B.e2); gl.bindTexture(gl.TEXTURE_2D, B.e1.tex); gl.uniform2f(U.dir, 0, 8 / H); this.quad(full, uv);
+      // 4) add on top of the presented frame
+      this.target(null);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+      gl.bindTexture(gl.TEXTURE_2D, B.e2.tex);
+      gl.uniform1i(U.mode, 2);
+      this.quad(full, uv);
+      gl.disable(gl.BLEND);
     }
 
     copyScene() {
