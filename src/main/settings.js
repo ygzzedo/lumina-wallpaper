@@ -23,6 +23,7 @@ const DEFAULTS = {
   density: 'comfortable',   // compact | comfortable
   radius: 'soft',           // sharp | soft | round
   reduceMotion: false,
+  transparency: true,       // Windows 11 acrylic behind the UI window
   animatedThumbs: 'hover',  // always | hover | never
   showCardTitles: true,
   applyOnClick: true,       // clicking a wallpaper switches it right away (WE style); OK closes

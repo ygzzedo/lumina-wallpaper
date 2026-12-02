@@ -9,11 +9,11 @@ const TYPE_ICON = { video: 'film', image: 'image', web: 'globe', scene: 'layers'
 const ACCENTS = ['#7c5cff', '#3d8bfd', '#8b5cf6', '#e2487c', '#f07b2a', '#2fb36d', '#14a5a5', '#d6a419', '#e5484d', '#9aa4b2'];
 // [background, sidebar, card, line] — the theme previews only.
 const THEMES = {
-  graphite: ['#09090c', '#0e0e12', '#1a1a21', '#2b2b36'],
-  midnight: ['#060a18', '#0a1024', '#13203f', '#24345f'],
-  slate: ['#111418', '#151a1f', '#1f252c', '#343d47'],
+  graphite: ['#1b1f2b', '#11141d', '#232836', '#343a4b'],
+  midnight: ['#0d1638', '#0a1230', '#17234d', '#2a3a6e'],
+  slate: ['#1b2027', '#14181d', '#232a32', '#38414c'],
   amoled: ['#000000', '#000000', '#0e0e0e', '#262626'],
-  light: ['#f1f1f6', '#fbfbfd', '#ffffff', '#d3d3de'],
+  light: ['#dfe3ee', '#f6f7fb', '#ffffff', '#c9cedd'],
   contrast: ['#000000', '#000000', '#0a0a0a', '#c4c4c4'],
 };
 const GRID_MIN = { 1: '160px', 2: '210px', 3: '290px' };
@@ -83,6 +83,8 @@ function applyAppearance() {
   root.dataset.radius = s.radius || 'soft';
   root.dataset.density = s.density || 'comfortable';
   root.dataset.motion = s.reduceMotion ? 'reduced' : 'full';
+  // Opaque themes (true black, high contrast) never show the backdrop.
+  root.dataset.glass = S.glass && s.transparency !== false ? 'on' : 'off';
   root.lang = S.language;
   root.style.setProperty('--accent', s.accent || '#7c5cff');
   root.style.setProperty('--card-min', GRID_MIN[s.gridSize] || GRID_MIN[2]);
@@ -159,8 +161,8 @@ function applySide() {
 
 function renderRail() {
   const we = S.we || {};
-  $('#rail').innerHTML = NAV.map(([id, ico]) => {
-    if (id === 'sec') return `<div class="nav-sec"><span>${esc(t('nav.sec.' + ico))}</span></div>`;
+  $('#rail').innerHTML = NAV.map(([id, ico], idx) => {
+    if (id === 'sec') return idx ? '<div class="nav-sec" role="separator"></div>' : '';
     const n = id === 'library' ? S.items.length : id === 'workshop' && we.found ? we.count : 0;
     const count = n ? `<span class="count">${n}</span>` : '';
     return `<button class="nav-item ${ui.page === id ? 'on' : ''}" data-nav="${id}" title="${esc(t('nav.' + id))}">${icon(ico)}<span class="txt">${esc(t('nav.' + id))}</span>${count}</button>`;
@@ -231,7 +233,11 @@ function renderAll() {
 
 function renderPage() {
   const page = $('#page');
-  page.className = `page ${ui.page === 'library' ? '' : 'scroll'}`;
+  // The page eases in only when it changes, not on every state push.
+  const entering = page.dataset.p !== ui.page;
+  page.dataset.p = ui.page;
+  page.className = `page ${ui.page === 'library' ? '' : 'scroll'}${entering ? ' enter' : ''}`;
+  if (entering) setTimeout(() => page.classList.remove('enter'), 450);
   renderHeader();
   ({ library: renderLibrary, workshop: renderWorkshop, upload: renderUpload, themes: renderThemes, customize: renderCustomize, settings: renderSettings }[ui.page] || renderLibrary)();
 }
@@ -572,6 +578,7 @@ function renderCustomize() {
       ${rowSeg('gridSize', t('cu.grid'), '', [['1', 'S'], ['2', 'M'], ['3', 'L']], s.gridSize)}
       ${rowSwitch('showCardTitles', t('cu.titles'), '', s.showCardTitles !== false)}
       ${rowSeg('animatedThumbs', t('cu.thumbs'), '', [['always', t('thumbs.always')], ['hover', t('thumbs.hover')], ['never', t('thumbs.never')]], s.animatedThumbs)}
+      ${S.glass ? rowSwitch('transparency', t('cu.glass'), t('cu.glassHint'), s.transparency !== false) : ''}
       ${rowSwitch('reduceMotion', t('cu.motion'), '', s.reduceMotion)}
       ${rowSwitch('applyOnClick', t('cu.applyOnClick'), t('cu.applyOnClickHint'), s.applyOnClick !== false)}
     </div>
@@ -908,7 +915,7 @@ function bind() {
       return;
     }
     const toggle = tg.closest('[data-toggle]');
-    if (toggle) { const k = toggle.dataset.toggle; const cur = k === 'weEnabled' ? S.we.enabled : S.settings[k]; const v = k === 'showCardTitles' || k === 'applyOnClick' || k === 'adaptive' ? cur === false : !cur; toggle.classList.toggle('on', v); set({ [k]: v }); return; }
+    if (toggle) { const k = toggle.dataset.toggle; const cur = k === 'weEnabled' ? S.we.enabled : S.settings[k]; const v = ['showCardTitles', 'applyOnClick', 'adaptive', 'transparency'].includes(k) ? cur === false : !cur; toggle.classList.toggle('on', v); set({ [k]: v }); return; }
     const seg = tg.closest('[data-seg]');
     if (seg) { const k = seg.dataset.seg; const raw = seg.dataset.v; const v = ['uiScale', 'gridSize'].includes(k) ? Number(raw) : raw; for (const b of seg.parentElement.children) b.classList.toggle('on', b === seg); set({ [k]: v }); return; }
     const th = tg.closest('[data-theme-pick]');

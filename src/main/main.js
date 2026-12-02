@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, screen, Tray, Menu, nativeImage, shell, protocol, session, desktopCapturer, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, screen, Tray, Menu, nativeImage, shell, protocol, session, desktopCapturer, powerMonitor, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -132,6 +132,7 @@ function buildState() {
     libraryPath: library.root,
     we: { enabled: weEnabled(), found: !!(we && we.info.found), dirs: we ? we.info.contentDirs : [], count: we ? we.list().length : 0, extraDirs: settings.get('weExtraDirs') || [] },
     version: app.getVersion(),
+    glass: GLASS_OK,
   };
 }
 
@@ -423,7 +424,19 @@ function installSamples() {
 
 // ---------------------------------------------------------------- main UI window
 
+// Windows 11 22H2+ draws an acrylic backdrop behind the UI window, so the live wallpaper shows
+// through, blurred. Older systems (and the user's opt-out) get an opaque window.
+const GLASS_OK = process.platform === 'win32' && Number(os.release().split('.')[2] || 0) >= 22621;
+const glassOn = () => GLASS_OK && settings.get('transparency') !== false;
+function applyGlass() {
+  nativeTheme.themeSource = settings.get('theme') === 'light' ? 'light' : 'dark';
+  if (!mainWin || mainWin.isDestroyed() || !GLASS_OK) return;
+  mainWin.setBackgroundColor(glassOn() ? '#00000000' : '#0c0e16');
+  mainWin.setBackgroundMaterial(glassOn() ? 'acrylic' : 'none');
+}
+
 function createMainWindow({ show = true } = {}) {
+  nativeTheme.themeSource = settings.get('theme') === 'light' ? 'light' : 'dark';
   mainWin = new BrowserWindow({
     width: 1360,
     height: 840,
@@ -431,7 +444,8 @@ function createMainWindow({ show = true } = {}) {
     minHeight: 620,
     show: false,
     frame: false,
-    backgroundColor: '#101216',
+    backgroundColor: glassOn() ? '#00000000' : '#0c0e16',
+    ...(glassOn() ? { backgroundMaterial: 'acrylic' } : {}),
     title: 'Lumina Wallpaper',
     icon: path.join(ASSETS, 'icon.png'),
     webPreferences: {
@@ -542,6 +556,7 @@ function setGlobal(patch) {
     if (patch.replaceWindowsWallpaper) { winSync.enable(); scheduleWindowsSync(500); } else winSync.restore();
   }
   if ('language' in patch) updateTrayMenu();
+  if ('transparency' in patch || 'theme' in patch) applyGlass();
   forceStateRefresh();
   pushState();
 }
@@ -918,6 +933,24 @@ async function devSnapshot(dir) {
   if (mainWin) {
     const ui = await mainWin.webContents.capturePage();
     fs.writeFileSync(path.join(dir, 'ui.png'), ui.toPNG());
+  }
+  // LUMINA_SNAPSHOT_SCREEN: the window as composited on screen (acrylic backdrop included).
+  if (process.env.LUMINA_SNAPSHOT_SCREEN && mainWin) {
+    mainWin.setAlwaysOnTop(true);
+    mainWin.show();
+    mainWin.focus();
+    await new Promise((r) => setTimeout(r, 1500));
+    const b = mainWin.getBounds();
+    const d = screen.getDisplayMatching(b);
+    const sf = d.scaleFactor;
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: d.size.width * sf, height: d.size.height * sf } });
+    const src = sources.find((s) => String(s.display_id) === String(d.id)) || sources[0];
+    if (src) {
+      const crop = src.thumbnail.crop({ x: Math.round((b.x - d.bounds.x) * sf), y: Math.round((b.y - d.bounds.y) * sf), width: Math.round(b.width * sf), height: Math.round(b.height * sf) });
+      fs.writeFileSync(path.join(dir, 'screen.png'), crop.toPNG());
+    }
+    mainWin.setAlwaysOnTop(false);
+    mainWin.hide();
   }
   for (const [id, entry] of walls) {
     const inner = await entry.win.webContents.executeJavaScript(`(async () => {
