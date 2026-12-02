@@ -86,7 +86,7 @@ function weValues(item) {
   const saved = (settings.data.props[item.id] || {}).we || {};
   const out = {};
   // WE hands properties over sorted by name (some wallpapers rely on that order, e.g. "effect"
-  // must arrive before "scene" in the Corsair collection).
+  // must arrive before "scene").
   const defs = (item.weProps || []).slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const p of defs) {
     if (p.type === 'text') continue;
