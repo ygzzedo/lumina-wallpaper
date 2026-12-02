@@ -21,6 +21,7 @@ Para desenvolver: `npm start`.
 
 - **Primeira execução**: idioma, termos de uso e, se o Wallpaper Engine estiver instalado, migração das configurações e dos wallpapers ativos.
 - **Idiomas**: português (Brasil), inglês e espanhol (automático pelo sistema ou escolhido em Personalizar).
+- **Interface**: barra lateral com busca (Ctrl F), navegação por seções e contadores, cartão "tocando agora" (pausa, mudo, volume geral); recolhe para uma coluna de ícones. Títulos grandes, seletor de monitor no topo e cartões de vidro com a cor de destaque em gradiente.
 - **Biblioteca** com busca, tipos, origem, tags, "em uso", ordenação e miniaturas (GIFs animam só ao passar o mouse, se você quiser).
 - **Troca ao clicar, OK e Cancelar** como no Wallpaper Engine: clicar já troca o fundo, OK fecha mantendo, Cancelar volta ao anterior.
 - **Enviar**: adicione wallpapers animados ou estáticos com título, descrição, tags, classificação, autor e miniatura própria.

@@ -349,6 +349,15 @@
           }
         }
       }
+      // TEX flag 1 = "nointerpolation" (pixel art, noise/lookup tables): WE samples these with nearest filtering.
+      if (t.flags & 1) {
+        for (const tx of out.images || [out.tex]) {
+          gl.bindTexture(gl.TEXTURE_2D, tx);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+        out.nearest = true;
+      }
       out.format = t.format;
       if (t.frames && t.frames.length) {
         out.frames = t.frames;
@@ -1072,7 +1081,7 @@
 
       for (const eff of obj.effects || []) {
         try {
-          const e = await this.loadEffect(eff);
+          const e = await this.loadEffect(eff, layer);
           if (e) layer.effects.push(e);
         } catch (err) {
           this.stats.effectsSkipped++;
@@ -1269,7 +1278,7 @@
       layer.size = [1, 1];
       layer.originalOrigin = layer.origin.slice();
       for (const eff of obj.effects || []) {
-        try { const e = await this.loadEffect(eff); if (e) layer.effects.push(e); } catch (err) {
+        try { const e = await this.loadEffect(eff, layer); if (e) layer.effects.push(e); } catch (err) {
           this.stats.effectsSkipped++;
           this.stats.failures.push({ effect: eff.file, error: String(err.message).slice(0, 600) });
         }
@@ -1340,8 +1349,10 @@
       for (const [prop, constName] of Object.entries({ ...(mp.usershadervalues || {}), ...(ip.usershadervalues || {}) })) consts[constName] = { user: prop, value: consts[constName] };
       const values = {};
       const anims = [];
+      const matNames = {}; // material constant name (lower case) -> uniform, for scripts (getMaterial)
       for (const [uname, meta] of Object.entries(ann.uniforms)) {
         if (!meta.material && meta.default === undefined) continue;
+        if (meta.material) matNames[String(meta.material).toLowerCase()] = uname;
         let raw = meta.material && consts[meta.material] !== undefined ? consts[meta.material] : meta.default;
         if (meta.material && consts[meta.material] === undefined) {
           const k = Object.keys(consts).find((x) => x.toLowerCase() === String(meta.material).toLowerCase());
@@ -1362,10 +1373,10 @@
       for (const bd of opts.bind || []) textures[bd.index] = bd.name;
       if (textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.needsSceneCopy = true;
       if ((defines.AUDIOPROCESSING | 0) > 0) this.wantsAudio = true;
-      return { program, values, anims: anims.length ? anims : null, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
+      return { program, values, matNames, anims: anims.length ? anims : null, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
     }
 
-    async loadEffect(inst) {
+    async loadEffect(inst, owner) {
       const V = this.V;
       const effect = await this.fetchJson(inst.file);
       if (!effect) throw new Error('effect.json não encontrado');
@@ -1388,7 +1399,14 @@
       }
       if (!passes.length) return null;
       this.stats.effects++;
-      return { name: effect.name || inst.file, visible: inst.visible, passes, fbos };
+      const out = { name: effect.name || inst.file, visible: inst.visible, passes, fbos, objId: inst.id };
+      // Effect properties can carry SceneScripts too (thisObject = the effect, e.g. getMaterial(n) tweaks).
+      if (owner && !this.opts.compileOnly) {
+        for (const [prop, spec] of Object.entries(inst)) {
+          if (spec && typeof spec === 'object' && typeof spec.script === 'string') this.scripts.add(owner, prop, spec, out);
+        }
+      }
+      return out;
     }
 
     // ---------------------------------------------------------------- frame

@@ -242,11 +242,40 @@
         .filter((n) => n !== l && n.parentId != null && String(n.parentId) === String(l.objId))
         .map((n) => this.proxy(n));
       p.id = l.objId;
+      p.getMaterial = (i) => this.material(l, Number(i) || 0);
       p.getTextureAnimation = () => this.textureAnimation(l);
       p.getAnimation = () => null;
       p.play = () => {}; p.stop = () => {}; p.pause = () => {};
       l.__proxy = p;
       return p;
+    }
+
+    /**
+     * IMaterial: the shader constants of pass `i` (an effect's material passes, or a layer's own
+     * material), read and written by their material names (e.g. mat.rayintensity = 0.4).
+     */
+    material(l, i) {
+      const passes = l.passes ? l.passes.filter((x) => !x.copy) : l.basePass ? [l.basePass] : [];
+      const pass = passes[i];
+      if (!pass) return {};
+      const names = pass.matNames || {};
+      const uni = (k) => names[String(k).toLowerCase()];
+      return new Proxy({}, {
+        get: (_, k) => {
+          const v = typeof k === 'string' && uni(k) ? pass.values[uni(k)] : undefined;
+          if (!v) return undefined;
+          return v.length === 1 ? v[0] : v.length === 2 ? new Vec2(v) : v.length === 3 ? new Vec3(v) : new Vec4(v);
+        },
+        set: (_, k, val) => {
+          const u = typeof k === 'string' ? uni(k) : null;
+          if (!u) return true;
+          const n = (pass.values[u] || []).length || (typeof val === 'number' ? 1 : 3);
+          pass.values[u] = n === 1 ? [Number(val) || 0] : parts(val, n);
+          if (pass.anims) pass.anims = pass.anims.filter((a) => a.uname !== u); // a script value replaces keyframes
+          this.scene.animated = true;
+          return true;
+        },
+      });
     }
 
     textureAnimation(l) {
@@ -291,7 +320,8 @@
     }
 
     /** Compiles a script attached to `layer.prop` ('origin', 'visible', 'text', ...). */
-    add(layer, prop, spec) {
+    /** `target` is what the script's property belongs to when it isn't the layer itself (an effect). */
+    add(layer, prop, spec, target) {
       const code = spec && spec.script;
       if (!code) return;
       let mod;
@@ -300,13 +330,13 @@
         const overrides = spec.scriptproperties || null;
         // eslint-disable-next-line no-new-func
         const fn = new Function(...ARG_NAMES, body);
-        mod = fn(this.engine, this.proxy(layer), this.thisScene, this.proxy(layer), this.input, this.shared, this.localStorage, console,
+        mod = fn(this.engine, this.proxy(layer), this.thisScene, this.proxy(target || layer), this.input, this.shared, this.localStorage, console,
           () => createScriptProperties(overrides, (v) => this.scene.V.resolve(v)), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } }, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
       } catch (err) {
         warn('script não compilou', layer.name, prop, err.message);
         return;
       }
-      const s = { layer, prop, mod, errors: 0, inited: false };
+      const s = { layer: target || layer, prop, mod, errors: 0, inited: false };
       this.scripts.push(s);
       if (mod && ['mediaPropertiesChanged', 'mediaPlaybackChanged', 'mediaStatusChanged'].some((k) => typeof mod[k] === 'function')) this.scene.wantsMedia = true;
       if (mod && CURSOR_EVENTS.some((k) => typeof mod[k] === 'function')) { s.cursor = true; this.scene.wantsPointer = true; }
@@ -913,6 +943,7 @@
       const bytes = new Uint8Array(buf);
       const dv = new DataView(buf);
       if (bytes.length < 24 || dec.decode(bytes.subarray(0, 4)) !== 'MDLV') return null;
+      const version = Number(dec.decode(bytes.subarray(4, 8))) || 0;
       let o = bytes.indexOf(0) + 1;
       const flags = dv.getUint32(o, true); const count = dv.getUint32(o + 8, true); o += 12;
       if (!count || count > 256) return null;
@@ -924,9 +955,13 @@
       if (flags & 0x8) { layout.uv = stride; stride += 8; } else if (flags & 0x20) { layout.uv4 = stride; stride += 16; }
       const meshes = [];
       for (let m = 0; m < count; m++) {
+        while (o < bytes.length && bytes[o] === 0) o++; // MDLV0026 pads between sub-meshes
         const e = bytes.indexOf(0, o);
         if (e < 0) return null;
         const material = dec.decode(bytes.subarray(o, e)); o = e + 1;
+        // MDLV0026+ (WE recompiles older models into it): u32 0, a bounding box (6 floats) and a u32
+        // vertex format sit between the material and the vertex block.
+        if (version >= 26) o += 28;
         let found = null;
         for (let p = o; p < o + 16 && p + 8 <= bytes.length; p++) {
           const V = dv.getUint32(p, true);
