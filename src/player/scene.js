@@ -336,6 +336,31 @@
         out = this.uploadBitmap(bmp, bmp.width, bmp.height, clamp, Math.max(bmp.width, Math.round(tw * k)), Math.max(bmp.height, Math.round(th * k)));
         Object.assign(out, { tw, th, iw: t.iw, ih: t.ih });
       } else {
+        const tex = this.uploadRaw(t, mip, data, clamp);
+        out = { tex, w: mip.w, h: mip.h, tw: mip.w, th: mip.h, iw: t.iw, ih: t.ih, uvW: Math.min(1, t.iw / mip.w) || 1, uvH: Math.min(1, t.ih / mip.h) || 1 };
+        // Sprite sheets spread over several images (frames carry an imageId).
+        if (t.images.length > 1 && t.frames && t.frames.some((fr) => fr.imageId > 0)) {
+          out.images = [tex];
+          for (let im = 1; im < t.images.length; im++) {
+            const m = t.images[im] && t.images[im][0];
+            if (!m) break;
+            out.images.push(this.uploadRaw(t, m, m.compressed ? lz4(m.data, m.rawSize) : m.data, clamp));
+          }
+        }
+      }
+      out.format = t.format;
+      if (t.frames && t.frames.length) {
+        out.frames = t.frames;
+        out.duration = t.frames.reduce((sum, fr) => sum + fr.time, 0);
+        if (t.frames.length > 1) this.animated = true;
+      }
+      return out;
+    }
+
+    /** Uploads one raw/DXT image of a TEX file; returns the GL texture. */
+    uploadRaw(t, mip, data, clamp) {
+      const gl = this.gl;
+      {
         const tex = this.newTex(clamp);
         const fmt = t.format;
         if (fmt === 0) {
@@ -354,15 +379,8 @@
         } else {
           throw new Error(`formato ${fmt} não suportado`);
         }
-        out = { tex, w: mip.w, h: mip.h, tw: mip.w, th: mip.h, iw: t.iw, ih: t.ih, uvW: Math.min(1, t.iw / mip.w) || 1, uvH: Math.min(1, t.ih / mip.h) || 1 };
+        return tex;
       }
-      out.format = t.format;
-      if (t.frames && t.frames.length) {
-        out.frames = t.frames;
-        out.duration = t.frames.reduce((s, f) => s + f.time, 0);
-        if (t.frames.length > 1) this.animated = true;
-      }
-      return out;
     }
 
     async videoTexture(data, t, clamp) {
@@ -421,42 +439,22 @@
       this.attachScripts(layer, obj);
     }
 
-    /** Parses a WE puppet .mdl mesh (positions + UVs + u16 triangles). Bones/animation are not applied (rest pose). */
-    static parseMdl(buf) {
-      const b = new DataView(buf);
-      const bytes = new Uint8Array(buf);
-      let o = bytes.indexOf(0) + 1 + 12; // "MDLVxxxx\0", flags, two counters
-      o = bytes.indexOf(0, o) + 1; // material path
-      for (let p = o; p < o + 96 && p + 8 <= buf.byteLength; p++) {
-        const V = b.getUint32(p, true);
-        if (V < 52 || p + 8 + V > buf.byteLength) continue;
-        const I = b.getUint32(p + 4 + V, true);
-        if (!I || I % 6 || p + 8 + V + I > buf.byteLength) continue;
-        for (const s of [52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96]) {
-          if (V % s) continue;
-          const nv = V / s;
-          const idx = new Uint16Array(I / 2);
-          let mx = 0;
-          for (let k = 0; k < idx.length; k++) { idx[k] = b.getUint16(p + 8 + V + k * 2, true); if (idx[k] > mx) mx = idx[k]; }
-          if (mx >= nv || mx < nv * 0.5) continue;
-          const vtx = new Float32Array(nv * 4);
-          for (let i = 0; i < nv; i++) {
-            const q = p + 4 + i * s;
-            vtx[i * 4] = b.getFloat32(q, true); vtx[i * 4 + 1] = b.getFloat32(q + 4, true);
-            vtx[i * 4 + 2] = b.getFloat32(q + s - 8, true); vtx[i * 4 + 3] = b.getFloat32(q + s - 4, true);
-          }
-          return { vtx, idx };
-        }
-      }
-      return null;
-    }
-
-    async bakePuppet(path, tex) {
+    /**
+     * Puppet warp layer: the texture is an atlas of parts that the MDL mesh puts back together.
+     * With a skeleton and animation layers the mesh is skinned on the CPU and redrawn every frame
+     * (at a resolution matched to the screen); otherwise it is baked once.
+     */
+    async createPuppet(path, tex, animLayers) {
       const buf = await this.fetchBuf(path);
-      const mesh = buf && WeScene.parseMdl(buf);
-      if (!mesh) throw new Error('malha do puppet não reconhecida');
+      const layers = Array.isArray(animLayers) ? animLayers.filter((l) => l && l.animation != null) : [];
+      const model = buf && window.WeSceneExtras.Puppet.parse(buf, layers.map((l) => Number(l.animation)));
+      if (!model) throw new Error('malha do puppet não reconhecida');
       const gl = this.gl;
       const w = tex.iw || tex.w; const h = tex.ih || tex.h;
+      const animated = !!(model.skeleton && model.anims.size && layers.some((l) => l.visible !== false && model.anims.has(Number(l.animation))));
+      // Animated puppets redraw every frame: keep their buffer near screen resolution.
+      const ps = animated ? Math.max(0.25, Math.min(1, (this.texScale || 1) * (this.opts.renderScale ?? 1))) : 1;
+      const pw = Math.max(1, Math.round(w * ps)); const ph = Math.max(1, Math.round(h * ps));
       if (!this.puppetProg) {
         this.puppetProg = this.compile(
           '#version 300 es\nin vec2 p; in vec2 u; uniform vec2 hsz; uniform int mode; out vec2 v;\nvoid main(){ v = u; gl_Position = mode == 1 ? vec4(p, 0.0, 1.0) : vec4(p.x / hsz.x, -p.y / hsz.y, 0.0, 1.0); }',
@@ -464,48 +462,79 @@
         gl.bindAttribLocation(this.puppetProg, 0, 'p');
         gl.bindAttribLocation(this.puppetProg, 1, 'u');
         gl.linkProgram(this.puppetProg);
+        const U = (n) => gl.getUniformLocation(this.puppetProg, n);
+        this.puppetU = { t: U('t'), mode: U('mode'), hsz: U('hsz'), uvs: U('uvs') };
+        this.quadVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1]), gl.STATIC_DRAW);
       }
-      const prog = this.puppetProg;
-      const U = (n) => gl.getUniformLocation(prog, n);
-      const vp = gl.getParameter(gl.VIEWPORT);
-      const pre = this.fbo(w, h);
-      const out = this.fbo(w, h);
+      const { mesh } = model;
+      const pre = this.fbo(pw, ph);
+      const out = this.fbo(pw, ph);
       const vao = gl.createVertexArray();
-      const vb = gl.createBuffer(); const ib = gl.createBuffer();
+      const pb = gl.createBuffer(); const ub = gl.createBuffer(); const ib = gl.createBuffer();
       gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.vtx, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.pos, animated ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, ub);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.uv, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 8, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.idx, gl.STATIC_DRAW);
-      gl.useProgram(prog);
-      // 1) parts in index order, premultiplied "over" blending
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pre.fb);
-      gl.viewport(0, 0, w, h);
-      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.tex);
-      gl.uniform1i(U('t'), 0); gl.uniform1i(U('mode'), 0);
-      gl.uniform2f(U('hsz'), w / 2, h / 2); gl.uniform2f(U('uvs'), tex.uvW || 1, tex.uvH || 1);
-      gl.drawElements(gl.TRIANGLES, mesh.idx.length, gl.UNSIGNED_SHORT, 0);
-      // 2) back to straight alpha like every other layer texture
-      const quad = new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1]);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-      gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
-      gl.disable(gl.BLEND);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.bindTexture(gl.TEXTURE_2D, pre.tex);
-      gl.uniform1i(U('mode'), 1);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      const qvao = gl.createVertexArray();
+      gl.bindVertexArray(qvao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
       gl.bindVertexArray(this.vao);
-      gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao);
-      this.freeFbo(pre);
-      gl.deleteFramebuffer(out.fb);
-      return { ...tex, tex: out.tex, tw: w, th: h, iw: w, ih: h, w, h, uvW: 1, uvH: 1, format: 0, frames: null };
+      const posed = animated ? new Float32Array(mesh.nv * 2) : null;
+      let lastT = -1;
+      const draw = () => {
+        const vp = gl.getParameter(gl.VIEWPORT);
+        const U = this.puppetU;
+        gl.useProgram(this.puppetProg);
+        // 1) parts in index order, premultiplied "over" blending
+        gl.bindVertexArray(vao);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, pre.fb);
+        gl.viewport(0, 0, pw, ph);
+        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+        gl.uniform1i(U.t, 0); gl.uniform1i(U.mode, 0);
+        gl.uniform2f(U.hsz, w / 2, h / 2); gl.uniform2f(U.uvs, tex.uvW || 1, tex.uvH || 1);
+        gl.drawElements(gl.TRIANGLES, mesh.idx.length, gl.UNSIGNED_SHORT, 0);
+        // 2) back to straight alpha like every other layer texture
+        gl.bindVertexArray(qvao);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+        gl.disable(gl.BLEND);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindTexture(gl.TEXTURE_2D, pre.tex);
+        gl.uniform1i(U.mode, 1);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+        gl.bindVertexArray(this.vao);
+      };
+      draw();
+      const result = {
+        animated,
+        tex: { ...tex, tex: out.tex, tw: pw, th: ph, iw: w, ih: h, w, h, uvW: 1, uvH: 1, format: 0, frames: null },
+        update: (time) => {
+          if (!animated || Math.abs(time - lastT) < 1 / 120) return;
+          lastT = time;
+          window.WeSceneExtras.Puppet.pose(model, layers, time, posed);
+          gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, posed);
+          draw();
+        },
+      };
+      if (!animated) {
+        // Static bake: the mesh buffers are no longer needed.
+        gl.deleteBuffer(pb); gl.deleteBuffer(ub); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); gl.deleteVertexArray(qvao);
+        this.freeFbo(pre);
+      }
+      return result;
     }
 
     fbo(w, h) {
@@ -700,6 +729,7 @@
       const material = model.material ? await this.fetchJson(model.material) : null;
       const pass = material && material.passes && material.passes[0] ? material.passes[0] : {};
       let tex = null;
+      let puppet = null;
       if (kind === 'image') {
         // Instanced models (e.g. launcher icons) carry their own texture in obj.instance.
         const instTex = obj.instance && Array.isArray(obj.instance.textures) ? obj.instance.textures[0] : null;
@@ -709,7 +739,7 @@
         if (!tex) throw new Error('textura indisponível');
         // Puppet warp: the texture is an atlas of parts that the MDL mesh puts back together.
         if (model.puppet && !this.opts.compileOnly) {
-          try { tex = (await this.bakePuppet(String(model.puppet), tex)) || tex; } catch (err) { warn('puppet', String(err.message).slice(0, 160)); }
+          try { puppet = await this.createPuppet(String(model.puppet), tex, obj.animationlayers); if (puppet) tex = puppet.tex; } catch (err) { warn('puppet', String(err.message).slice(0, 160)); }
         }
       } else if (kind === 'solidlayer') {
         tex = this.whiteTex;
@@ -751,11 +781,21 @@
       }
       if (kind !== 'image' && kind !== 'solidlayer' && !layer.effects.length) return; // compose layer without effects does nothing
       layer.modelPath = modelPath;
+      if (puppet && puppet.animated) { layer.puppet = puppet; this.animated = true; }
       this.registerNode(layer, obj);
       // Layers whose material has its own shader (flag, retro, gradients...) render it as a base pass.
       const shader = String(pass.shader || '');
       if (kind === 'image' && shader && !/^generic(image|particle)/i.test(shader) && shader !== 'flat') {
-        try { layer.basePass = await this.buildPass(pass, {}, { base: true }); } catch (err) { warn('material', shader, String(err.message).slice(0, 200)); }
+        try {
+          layer.basePass = await this.buildPass(pass, {}, { base: true });
+          if (tex && !layer.puppet) layer.basePass.uvScale = [tex.uvW || 1, tex.uvH || 1];
+        } catch (err) { warn('material', shader, String(err.message).slice(0, 200)); }
+      }
+      // genericimage's own material knobs (older scenes): user alpha and brightness.
+      if (kind === 'image' && /^genericimage/i.test(shader)) {
+        const cv = pass.constantshadervalues || {};
+        if (cv.Alpha !== undefined) layer.alpha *= V.num(cv.Alpha, 1);
+        if (cv.Bright !== undefined) layer.brightness *= V.num(cv.Bright, 1);
       }
       layer.originalOrigin = layer.origin.slice();
       layer.parallaxDepth = V.vec(obj.parallaxDepth, 2, [0, 0]);
@@ -1134,6 +1174,7 @@
         for (let i = 0; i < tex.frames.length; i++) { const fr = tex.frames[i]; if (t < fr.time) { f = fr; idx = i; break; } t -= fr.time; }
         if (anim) anim.current = idx;
       }
+      if (tex.images) tex.tex = tex.images[f.imageId] || tex.images[0];
       return [f.x / tex.tw, f.y / tex.th, (f.x + f.w) / tex.tw, (f.y + f.h) / tex.th];
     }
 
@@ -1379,6 +1420,7 @@
       // Scripts (SceneScript) and particles advance before drawing.
       if (this.scripts && this.scripts.scripts.length) this.scripts.update(time, dt, this.audioBands);
       for (const l of this.layers) if (l.ps && !this.paused) l.ps.step(dt);
+      for (const l of this.layers) if (l.puppet && !l.destroyed && this.shown(l)) l.puppet.update(time);
       if (this.parallax) {
         const p = this.pointer || [0.5, 0.5];
         const k = Math.min(1, dt / Math.max(0.016, this.parallax.delay));
@@ -1659,7 +1701,9 @@
       // WE effect geometry: a quad in pixel units (centred), projected by g_ModelViewProjectionMatrix.
       // Vertex effects (skew, perspective, shake...) displace these pixel positions.
       const hw = prog.__ndc ? 1 : out.w / 2; const hh = prog.__ndc ? 1 : out.h / 2;
-      this.quad([[-hw, -hh], [hw, -hh], [-hw, hh], [hw, hh]], [[0, 0], [1, 0], [0, 1], [1, 1]]);
+      // Material passes on padded (non-power-of-two) textures only cover the image part of the texture.
+      const su = (p.uvScale && p.uvScale[0]) || 1; const sv = (p.uvScale && p.uvScale[1]) || 1;
+      this.quad([[-hw, -hh], [hw, -hh], [-hw, hh], [hw, hh]], [[0, 0], [su, 0], [0, sv], [su, sv]]);
       if (window.__luminaPassDebug) {
         const px = new Uint8Array(4);
         gl.readPixels(Math.floor(out.w / 2), Math.floor(out.h / 2), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);

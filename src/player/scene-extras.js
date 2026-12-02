@@ -619,5 +619,216 @@
     }
   }
 
-  window.WeSceneExtras = { ScriptHost, ParticleSystem, loadFont, renderText, Vec2, Vec3, Vec4, WEMath, WEColor };
+  // ================================================================ puppet warp
+  // WE puppet .mdl (reverse-engineered): "MDLVxxxx\0", u32 flags, u32, u32, material path, then a vertex
+  // buffer (u32 bytes + vertices: position first; 4 x u32 bone indices at stride-40, 4 x f32 weights at
+  // stride-24, uv at stride-8), an index buffer (u32 bytes + u16 triangles), "MDLS" skeleton
+  // (u32, u32 count; per bone: name, u32 flags, i32 parent, u32 64, 4x4 local bind matrix, JSON) and
+  // "MDLA" animations (per animation: u32 id, u32, name, mode, f32 fps, u32 length, u32, u32 tracks;
+  // per track: u32 bone, u32 bytes, frames of 9 floats pos/rot(euler)/scale, local to the parent).
+  const Puppet = (() => {
+    const dec = new TextDecoder();
+    const cstr = (bytes, o) => { const e = bytes.indexOf(0, o); if (e < 0 || e - o > 4096) return null; return [dec.decode(bytes.subarray(o, e)), e + 1]; };
+    const tag = (bytes, t, from) => {
+      const c = [...t].map((x) => x.charCodeAt(0));
+      for (let i = bytes.indexOf(c[0], from); i >= 0 && i < bytes.length - 4; i = bytes.indexOf(c[0], i + 1)) {
+        if (bytes[i + 1] === c[1] && bytes[i + 2] === c[2] && bytes[i + 3] === c[3]) return i;
+      }
+      return -1;
+    };
+    // 2D affine {a b c d x y}: x' = a*x + c*y + x0, y' = b*x + d*y + y0
+    const mul = (A, B) => ({ a: A.a * B.a + A.c * B.b, b: A.b * B.a + A.d * B.b, c: A.a * B.c + A.c * B.d, d: A.b * B.c + A.d * B.d, x: A.a * B.x + A.c * B.y + A.x, y: A.b * B.x + A.d * B.y + A.y });
+    const inv = (A) => {
+      const det = A.a * A.d - A.b * A.c || 1e-9;
+      const a = A.d / det; const b = -A.b / det; const c = -A.c / det; const d = A.a / det;
+      return { a, b, c, d, x: -(a * A.x + c * A.y), y: -(b * A.x + d * A.y) };
+    };
+    const trs = (px, py, r, sx, sy) => { const cs = Math.cos(r); const sn = Math.sin(r); return { a: cs * sx, b: sn * sx, c: -sn * sy, d: cs * sy, x: px, y: py }; };
+
+    function parseMesh(dv, bytes, start) {
+      for (let p = start; p < start + 96 && p + 8 <= bytes.length; p++) {
+        const V = dv.getUint32(p, true);
+        if (V < 52 || p + 8 + V > bytes.length) continue;
+        const I = dv.getUint32(p + 4 + V, true);
+        if (!I || I % 6 || p + 8 + V + I > bytes.length) continue;
+        let fallback = null;
+        for (const s of [96, 92, 88, 84, 80, 76, 72, 68, 64, 60, 56, 52]) {
+          if (V % s) continue;
+          const nv = V / s;
+          let ok = true; let skinned = true;
+          for (let i = 0; i < nv && ok; i++) {
+            const q = p + 4 + i * s;
+            const u = dv.getFloat32(q + s - 8, true); const v = dv.getFloat32(q + s - 4, true);
+            if (!(u > -0.05 && u < 1.05 && v > -0.05 && v < 1.05)) ok = false;
+            if (skinned) {
+              let sum = 0;
+              for (let k = 0; k < 4; k++) { const w = dv.getFloat32(q + s - 24 + k * 4, true); if (!(w >= -0.001 && w <= 1.001)) skinned = false; sum += w; }
+              for (let k = 0; k < 4; k++) if (dv.getUint32(q + s - 40 + k * 4, true) > 4096) skinned = false;
+              if (Math.abs(sum - 1) > 0.05) skinned = false;
+            }
+          }
+          if (!ok) continue;
+          const idx = new Uint16Array(I / 2);
+          let mx = 0;
+          for (let k = 0; k < idx.length; k++) { idx[k] = dv.getUint16(p + 8 + V + k * 2, true); if (idx[k] > mx) mx = idx[k]; }
+          if (mx >= nv) continue;
+          const mesh = { nv, idx, pos: new Float32Array(nv * 2), uv: new Float32Array(nv * 2), end: p + 8 + V + I };
+          if (skinned) { mesh.joints = new Uint16Array(nv * 4); mesh.weights = new Float32Array(nv * 4); }
+          for (let i = 0; i < nv; i++) {
+            const q = p + 4 + i * s;
+            mesh.pos[i * 2] = dv.getFloat32(q, true); mesh.pos[i * 2 + 1] = dv.getFloat32(q + 4, true);
+            mesh.uv[i * 2] = dv.getFloat32(q + s - 8, true); mesh.uv[i * 2 + 1] = dv.getFloat32(q + s - 4, true);
+            if (skinned) {
+              let sum = 0;
+              for (let k = 0; k < 4; k++) { mesh.joints[i * 4 + k] = dv.getUint32(q + s - 40 + k * 4, true); sum += (mesh.weights[i * 4 + k] = dv.getFloat32(q + s - 24 + k * 4, true)); }
+              if (sum > 0) for (let k = 0; k < 4; k++) mesh.weights[i * 4 + k] /= sum;
+            }
+          }
+          if (skinned) return mesh;
+          fallback = fallback || mesh;
+        }
+        if (fallback) return fallback;
+      }
+      return null;
+    }
+
+    function parseSkeleton(dv, bytes, from) {
+      const at = tag(bytes, 'MDLS', from);
+      if (at < 0) return null;
+      let o = bytes.indexOf(0, at) + 1;
+      o += 4; // section end / size
+      const n = dv.getUint32(o, true); o += 4;
+      if (!n || n > 4096) return null;
+      const bones = [];
+      for (let i = 0; i < n; i++) {
+        const nm = cstr(bytes, o); if (!nm) return null; o = nm[1];
+        o += 4; // flags
+        const parent = dv.getInt32(o, true); o += 4;
+        const msz = dv.getUint32(o, true); o += 4;
+        if (msz !== 64 || parent >= i || o + 64 > bytes.length) return null;
+        const m = []; for (let k = 0; k < 16; k++) { m.push(dv.getFloat32(o, true)); o += 4; }
+        const js = cstr(bytes, o); if (!js) return null; o = js[1];
+        const bind = { a: m[0], b: m[1], c: m[4], d: m[5], x: m[12], y: m[13] };
+        bones.push({ parent, bind, trs: [m[12], m[13], Math.atan2(m[1], m[0]), Math.hypot(m[0], m[1]), Math.hypot(m[4], m[5])] });
+      }
+      const world = [];
+      for (let i = 0; i < n; i++) world[i] = bones[i].parent >= 0 ? mul(world[bones[i].parent], bones[i].bind) : bones[i].bind;
+      for (let i = 0; i < n; i++) bones[i].invBind = inv(world[i]);
+      return { bones, end: o };
+    }
+
+    function findAnimation(dv, bytes, from, id, boneCount) {
+      const at = tag(bytes, 'MDLA', from);
+      if (at < 0) return null;
+      for (let p = at + 9; p + 32 < bytes.length; p++) {
+        if (dv.getUint32(p, true) !== id) continue;
+        let o = p + 8;
+        const nm = cstr(bytes, o); if (!nm) continue; o = nm[1];
+        const md = cstr(bytes, o); if (!md || !/^(loop|mirror|single)$/.test(md[0])) continue; o = md[1];
+        const fps = dv.getFloat32(o, true); const len = dv.getUint32(o + 4, true); const nt = dv.getUint32(o + 12, true); o += 16;
+        if (!(fps > 0 && fps <= 1000) || !len || len > 1e6 || !nt || nt > boneCount) continue;
+        const tracks = [];
+        let ok = true;
+        for (let i = 0; i < nt; i++) {
+          if (o + 8 > bytes.length) { ok = false; break; }
+          // Tracks follow bone order; the leading u32 is not a bone index (observed 0).
+          const bone = i; const sz = dv.getUint32(o + 4, true); o += 8;
+          if (sz % 36 || o + sz > bytes.length) { ok = false; break; }
+          const fr = new Float32Array(sz / 4);
+          for (let k = 0; k < fr.length; k++) fr[k] = dv.getFloat32(o + k * 4, true);
+          o += sz;
+          tracks.push({ bone, fr });
+        }
+        if (ok) return { id, name: nm[0], mode: md[0], fps, len, tracks };
+      }
+      return null;
+    }
+
+    function parse(buf, animIds = []) {
+      const bytes = new Uint8Array(buf);
+      const dv = new DataView(buf);
+      if (bytes.length < 24 || dec.decode(bytes.subarray(0, 4)) !== 'MDLV') return null;
+      let o = bytes.indexOf(0) + 1 + 12;
+      o = bytes.indexOf(0, o) + 1;
+      const mesh = parseMesh(dv, bytes, o);
+      if (!mesh) return null;
+      const out = { mesh, skeleton: null, anims: new Map() };
+      if (!mesh.joints) return out;
+      const sk = parseSkeleton(dv, bytes, mesh.end);
+      if (!sk) return out;
+      for (let i = 0; i < mesh.joints.length; i++) if (mesh.joints[i] >= sk.bones.length) mesh.joints[i] = 0;
+      out.skeleton = sk;
+      for (const id of animIds) {
+        const a = findAnimation(dv, bytes, sk.end, Number(id), sk.bones.length);
+        if (a) out.anims.set(Number(id), a);
+      }
+      return out;
+    }
+
+    /** Skins the mesh at time t with WE animation layers; writes 2D positions into `out`. */
+    function pose(model, layers, t, out) {
+      const { mesh, skeleton } = model;
+      const bones = skeleton.bones;
+      const n = bones.length;
+      const loc = bones.map((b) => b.trs.slice());
+      for (const L of layers) {
+        if (L.visible === false) continue;
+        const an = model.anims.get(Number(L.animation));
+        if (!an) continue;
+        const rate = Number(L.rate ?? 1);
+        let f = t * an.fps * rate;
+        if (an.mode === 'single') f = Math.min(Math.max(f, 0), an.len);
+        else if (an.mode === 'mirror') { const m = ((f % (2 * an.len)) + 2 * an.len) % (2 * an.len); f = m > an.len ? 2 * an.len - m : m; }
+        else f = ((f % an.len) + an.len) % an.len;
+        const f0 = Math.floor(f); const k = f - f0;
+        const w = Number(L.blend ?? 1);
+        for (const tr of an.tracks) {
+          const nf = tr.fr.length / 9;
+          const i0 = Math.min(f0, nf - 1) * 9; const i1 = Math.min(f0 + 1, nf - 1) * 9;
+          const fr = tr.fr;
+          const px = fr[i0] + (fr[i1] - fr[i0]) * k;
+          const py = fr[i0 + 1] + (fr[i1 + 1] - fr[i0 + 1]) * k;
+          let dr = fr[i1 + 5] - fr[i0 + 5];
+          if (dr > Math.PI) dr -= 2 * Math.PI; else if (dr < -Math.PI) dr += 2 * Math.PI;
+          const rz = fr[i0 + 5] + dr * k;
+          const sx = fr[i0 + 6] + (fr[i1 + 6] - fr[i0 + 6]) * k;
+          const sy = fr[i0 + 7] + (fr[i1 + 7] - fr[i0 + 7]) * k;
+          const b = bones[tr.bone].trs; const l = loc[tr.bone];
+          if (L.additive) {
+            l[0] += (px - b[0]) * w; l[1] += (py - b[1]) * w; l[2] += (rz - b[2]) * w;
+            l[3] *= 1 + (sx / (b[3] || 1) - 1) * w; l[4] *= 1 + (sy / (b[4] || 1) - 1) * w;
+          } else {
+            l[0] += (px - l[0]) * w; l[1] += (py - l[1]) * w; l[2] += (rz - l[2]) * w; l[3] += (sx - l[3]) * w; l[4] += (sy - l[4]) * w;
+          }
+        }
+      }
+      const world = new Array(n);
+      const skin = new Float64Array(n * 6);
+      for (let i = 0; i < n; i++) {
+        const l = loc[i];
+        const L = trs(l[0], l[1], l[2], l[3], l[4]);
+        world[i] = bones[i].parent >= 0 ? mul(world[bones[i].parent], L) : L;
+        const K = mul(world[i], bones[i].invBind);
+        skin.set([K.a, K.b, K.c, K.d, K.x, K.y], i * 6);
+      }
+      const { pos, joints, weights } = mesh;
+      for (let v = 0; v < mesh.nv; v++) {
+        const x = pos[v * 2]; const y = pos[v * 2 + 1];
+        let ox = 0; let oy = 0;
+        for (let j = 0; j < 4; j++) {
+          const w = weights[v * 4 + j];
+          if (!w) continue;
+          const q = joints[v * 4 + j] * 6;
+          ox += w * (skin[q] * x + skin[q + 2] * y + skin[q + 4]);
+          oy += w * (skin[q + 1] * x + skin[q + 3] * y + skin[q + 5]);
+        }
+        out[v * 2] = ox; out[v * 2 + 1] = oy;
+      }
+      return out;
+    }
+
+    return { parse, pose };
+  })();
+
+  window.WeSceneExtras = { ScriptHost, ParticleSystem, loadFont, renderText, Vec2, Vec3, Vec4, WEMath, WEColor, Puppet };
 })();

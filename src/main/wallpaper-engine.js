@@ -111,7 +111,9 @@ function parseProperties(general) {
     };
     if (type === 'slider') Object.assign(def, { min: Number(p.min ?? 0), max: Number(p.max ?? 100), step: p.fraction ? Number(p.step || 0.01) || 0.01 : 1 });
     if (type === 'combo') def.options = (p.options || []).map((o) => ({ label: localize(o.label, loc) || String(o.value), value: o.value }));
-    if (!['slider', 'combo', 'bool', 'color', 'textinput', 'text'].includes(type)) continue; // file/directory/etc.
+    // file/directory pickers are still delivered (empty when unset): wallpapers fall back to their bundled media.
+    if (type === 'file' || type === 'directory') def.value = p.value ?? '';
+    else if (!['slider', 'combo', 'bool', 'color', 'textinput', 'text'].includes(type)) continue;
     out.push(def);
   }
   return out.sort((a, b) => a.order - b.order);
