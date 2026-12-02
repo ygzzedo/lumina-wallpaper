@@ -81,13 +81,17 @@
     },
   };
 
-  function createScriptProperties(overrides) {
+  function createScriptProperties(overrides, resolve) {
     const values = {};
     const b = {};
+    // Overrides may bind to user properties ({user, value}), possibly nested; resolve them like any value.
+    const fallback = (o) => { let v = o; for (let i = 0; i < 8 && v && typeof v === 'object' && 'value' in v; i++) v = v.value; return v; };
     const adder = (def) => {
       if (def && def.name) {
         const o = overrides && overrides[def.name];
-        values[def.name] = o !== undefined ? (o && typeof o === 'object' && 'value' in o ? o.value : o) : def.value;
+        let v = o;
+        if (o && typeof o === 'object' && !Array.isArray(o)) v = resolve ? resolve(o) : fallback(o);
+        values[def.name] = o !== undefined && v !== undefined ? v : def.value;
       }
       return b;
     };
@@ -295,7 +299,7 @@
         // eslint-disable-next-line no-new-func
         const fn = new Function(...ARG_NAMES, body);
         mod = fn(this.engine, this.proxy(layer), this.thisScene, this.proxy(layer), this.input, this.shared, this.localStorage, console,
-          () => createScriptProperties(overrides), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } }, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
+          () => createScriptProperties(overrides, (v) => this.scene.V.resolve(v)), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } }, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
       } catch (err) {
         warn('script não compilou', layer.name, prop, err.message);
         return;
@@ -626,6 +630,14 @@
               const fo = V.num(op.fadeouttime, 0.5);
               if (fi > 0 && t < fi) alphaMul *= t / fi;
               if (fo > 0 && t > 1 - fo) alphaMul *= (1 - t) / fo;
+              break;
+            }
+            case 'oscillateposition': {
+              // Sway around the moving position: per-particle frequency/scale/phase, masked per axis.
+              if (!p.osc) p.osc = { f: rnd(V.num(op.frequencymin, 0), V.num(op.frequencymax, 1)), s: rnd(V.num(op.scalemin, 0), V.num(op.scalemax, 1)), ph: rnd(V.num(op.phasemin, 0), V.num(op.phasemax, 1)), last: [0, 0, 0] };
+              const mask = V.vec(op.mask, 3, [1, 1, 0]);
+              const w = Math.sin((p.age * p.osc.f + p.osc.ph) * Math.PI * 2) * p.osc.s;
+              for (let i = 0; i < 3; i++) { const o = w * mask[i]; p.pos[i] += o - p.osc.last[i]; p.osc.last[i] = o; }
               break;
             }
             case 'oscillatealpha': {

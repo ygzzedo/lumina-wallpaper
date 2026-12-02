@@ -95,8 +95,8 @@
 
   // ------------------------------------------------------------------ value helpers
   function makeVal(props) {
-    const resolve = (v) => {
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const resolve = (v, depth = 0) => {
+      if (v && typeof v === 'object' && !Array.isArray(v) && depth < 8) {
         if (v.user != null && props) {
           const name = typeof v.user === 'string' ? v.user : v.user.name;
           const p = props[name];
@@ -106,7 +106,8 @@
             return pv;
           }
         }
-        return 'value' in v ? v.value : undefined;
+        // The fallback can itself be a binding ({user, value: {user, value}}).
+        return 'value' in v ? resolve(v.value, depth + 1) : undefined;
       }
       return v;
     };
@@ -677,7 +678,12 @@
           else if (obj.text) await this.addText(obj);
           else if (obj.model && screenModels.has(obj)) await this.addScreenModel(obj, screenModels.get(obj));
           else if (obj.model) this.stats.skipped.push('modelos 3D');
-          else if (obj.origin !== undefined || obj.scale !== undefined) this.registerNode(this.baseLayer(obj, 'group'), obj);
+          else if (obj.origin !== undefined || obj.scale !== undefined) {
+            // Group nodes can carry scripts too (e.g. a dock's "enabled" flag, scripted origins).
+            const node = this.baseLayer(obj, 'group');
+            this.registerNode(node, obj);
+            this.attachScripts(node, obj);
+          }
         } catch (err) {
           warn('objeto ignorado', obj.name, err.message);
           this.stats.skipped.push(`${obj.particle ? 'partícula' : obj.text ? 'texto' : 'objeto'}: ${err.message}`.slice(0, 120));
