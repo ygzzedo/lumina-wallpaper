@@ -1235,6 +1235,8 @@
       const trailLen = this.V.num(ps.renderer.length, 0.05);
       const trailMax = this.V.num(ps.renderer.maxlength, 1000);
       const tex = l.tex;
+      const fr0 = tex.frames && tex.frames.length ? tex.frames[0] : null;
+      const texRatio = fr0 && fr0.w ? fr0.h / fr0.w : ((tex.ih || tex.h || 1) / (tex.iw || tex.w || 1)) || 1;
       let o = 0;
       const toScene = (p) => {
         const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
@@ -1270,7 +1272,8 @@
         const cx = W.o[0] + ox + lx * lcs - ly * lsn;
         const cy = W.o[1] + oy + lx * lsn + ly * lcs;
         // Non-uniform object scale squashes the sprites (a 0 axis hides them, as in WE).
-        const hx = (p.size * Math.abs(W.s[0])) / 2; const hy = (p.size * Math.abs(W.s[1])) / 2;
+        // WE: sprite width = size, height = size x texture (or frame) aspect ratio.
+        const hx = (p.size * Math.abs(W.s[0])) / 2; const hy = (p.size * texRatio * Math.abs(W.s[1])) / 2;
         const half = Math.max(hx, hy);
         if (!hx || !hy) continue;
         let ax; let ay; let bx; let by; // half-axes

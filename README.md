@@ -36,15 +36,16 @@ O Lumina lê a sua biblioteca do Wallpaper Engine **no lugar, sem copiar**, e ap
 | Tipo | Suporte |
 |---|---|
 | Vídeo | Completo |
-| Web | API do WE (`wallpaperPropertyListener`, `wallpaperRegisterAudioListener` com o áudio real do PC, stubs de mídia), propriedades editáveis, FPS e pausa real |
-| Cena | Camadas, hierarquia (pais/grupos), animações por keyframes, efeitos (shaders do próprio WE traduzidos para WebGL2), partículas, textos/relógios, SceneScript, modos de mistura, texturas animadas e de vídeo, sons, parallax e cursor |
-| Aplicativo / 3D | Não suportado (mostra a prévia) |
+| Web | API do WE (`wallpaperPropertyListener` na mesma ordem do WE, `wallpaperRegisterAudioListener` com o áudio real do PC, stubs de mídia), propriedades editáveis (incluindo arquivo/pasta vazios, para o wallpaper usar a mídia própria), FPS e pausa real |
+| Cena | Camadas, hierarquia (pais/grupos), animações por keyframes (absolutas e relativas), efeitos (shaders do próprio WE traduzidos para WebGL2), materiais próprios, **puppet warp animado** (malha, ossos e camadas de animação base/aditivas), partículas (sprites, cordas, shaders próprios, resposta ao áudio, profundidade), textos/relógios, SceneScript (incluindo **eventos de mouse** e **eventos de mídia** do Windows), modos de mistura, **bloom**, texturas animadas (inclusive em várias imagens) e de vídeo, sons, parallax |
+| Aplicativo / 3D | Não suportado (mostra a prévia); fundos de tela feitos com modelo plano (ex.: `retro`) são renderizados |
 
 Testes automatizados (em `src/main/main.js`, modos `LUMINA_*`):
 
 - **Compilação** de todos os efeitos de todas as cenas instaladas e das 38 demos do WE.
 - **Variações**: cada shader de efeito embutido do WE em todas as opções (278 variações, 276 compilam; as 2 restantes exigem iluminação 3D).
 - **Renderização com verificação de imagem** (tela preta, cor única) de todas as cenas e demos.
+- **Comparação visual com o próprio WE**: capturas de referência de cada wallpaper instalado e pontuação de diferença por imagem (scripts de apoio fora do repositório).
 
 Configurações migradas do WE: FPS, regras de reprodução (foco, maximizado, tela cheia, bateria), iniciar com o Windows, substituir wallpaper, resolução/qualidade, prioridade, idioma e tema, além dos wallpapers ativos por monitor.
 
@@ -60,5 +61,7 @@ Segurança: páginas de terceiros rodam isoladas (origem própria, sandbox, sem 
 ## Limitações
 
 - Cenas 3D (modelos e iluminação) e aplicativos do WE não são renderizados.
+- Cenas HDR usam uma aproximação do bloom (o renderizador é de 8 bits).
+- Cliques chegam aos wallpapers interativos só quando o cursor está sobre a área de trabalho.
 - Publicação online de wallpapers depende de um servidor que ainda não existe; o envio vai para a biblioteca local.
 - O instalador não é assinado digitalmente, então o Windows SmartScreen pode pedir confirmação.
