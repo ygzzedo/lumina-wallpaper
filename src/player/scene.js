@@ -1040,11 +1040,13 @@
         if (tex !== this.whiteTex && model.puppet && !this.opts.compileOnly) {
           try { puppet = await this.createPuppet(String(model.puppet), tex, obj.animationlayers); if (puppet) tex = puppet.tex; } catch (err) { warn('puppet', String(err.message).slice(0, 160)); }
         }
-      } else if (kind === 'solidlayer') {
+      } else {
+        // Solid layers draw a white quad; compose/fullscreen/project layers read the scene, but still need
+        // a texture so drawLayer runs their effects (they used to be skipped entirely).
         tex = this.whiteTex;
       }
 
-      const sizeDef = model.width && model.height ? [Number(model.width), Number(model.height)] : tex ? [tex.iw || tex.w, tex.ih || tex.h] : [this.sceneW, this.sceneH];
+      const sizeDef = model.width && model.height ? [Number(model.width), Number(model.height)] : tex && (kind === 'image' || kind === 'solidlayer') ? [tex.iw || tex.w, tex.ih || tex.h] : [this.sceneW, this.sceneH];
       let size = V.vec(obj.size, 2, sizeDef);
       if (!size[0] || !size[1]) size = sizeDef;
       if (kind === 'fullscreenlayer' || kind === 'projectlayer' || model.fullscreen) size = [this.sceneW, this.sceneH];
@@ -1337,6 +1339,7 @@
       // Keys are user property names, values are the shader constants ("material" names) they drive.
       for (const [prop, constName] of Object.entries({ ...(mp.usershadervalues || {}), ...(ip.usershadervalues || {}) })) consts[constName] = { user: prop, value: consts[constName] };
       const values = {};
+      const anims = [];
       for (const [uname, meta] of Object.entries(ann.uniforms)) {
         if (!meta.material && meta.default === undefined) continue;
         let raw = meta.material && consts[meta.material] !== undefined ? consts[meta.material] : meta.default;
@@ -1345,6 +1348,8 @@
           if (k) raw = consts[k];
         }
         if (raw === undefined) continue;
+        // Keyframe-animated material constants (intro fades, pulses): evaluated every frame in runPass.
+        if (raw && typeof raw === 'object' && raw.animation && raw.animation.c0) anims.push({ uname, anim: raw.animation });
         values[uname] = V.vec(raw, 16).slice(0, 16);
       }
       const textures = [];
@@ -1357,7 +1362,7 @@
       for (const bd of opts.bind || []) textures[bd.index] = bd.name;
       if (textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.needsSceneCopy = true;
       if ((defines.AUDIOPROCESSING | 0) > 0) this.wantsAudio = true;
-      return { program, values, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
+      return { program, values, anims: anims.length ? anims : null, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
     }
 
     async loadEffect(inst) {
@@ -2081,6 +2086,7 @@
       }
       const prog = p.program;
       const out = p.target ? this.namedFbo(e, p.target, w, h) || other : other;
+      if (p.anims) for (const a of p.anims) { const v = this.evalAnim(a.anim, time); if (v.length) { const cur = p.values[a.uname]; for (let i = 0; i < v.length && i < cur.length; i++) cur[i] = v[i]; } }
       if (this.sceneCopy && p.textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.copyScene();
       gl.disable(gl.BLEND);
       this.target(out);

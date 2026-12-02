@@ -9,6 +9,10 @@ let state = { paused: false, muted: false };
 let propsKey = '';
 let audioTimer = null;
 let audioWanted = false;
+// GPU resets (driver timeout / out of video memory) lose the WebGL context. Each loss rebuilds the
+// scene at a lower internal resolution; after a few, the wallpaper's preview is shown instead.
+let ctxLosses = 0;
+let ctxPenalty = 1;
 
 function build(c) {
   let node;
@@ -48,9 +52,28 @@ async function loadScene(canvas, c) {
   await new Promise((r) => requestAnimationFrame(r));
   const scene = new WeScene(canvas, c.url, {
     props: c.weProps || {}, fps: c.fps ?? 30, sceneFile: c.sceneFile || 'scene.json',
-    renderScale: c.renderScale ?? 1, adaptive: c.adaptive !== false,
+    renderScale: (c.renderScale ?? 1) * ctxPenalty, adaptive: c.adaptive !== false,
   });
   canvas.__scene = scene;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    if (scene.destroyed) return; // our own destroy() releases the context on purpose
+    e.preventDefault();
+    if (canvas !== el) return;
+    ctxLosses++;
+    ctxPenalty = Math.max(0.5, ctxPenalty * 0.75);
+    console.warn('[player] contexto WebGL perdido (' + ctxLosses + '); recriando a cena');
+    try { scene.destroy(); } catch { /* already gone */ }
+    canvas.__scene = null;
+    setTimeout(() => {
+      if (canvas !== el) return;
+      if (ctxLosses >= 3) { showPreview(canvas, c, 'contexto WebGL perdido repetidamente'); return; }
+      const fresh = document.createElement('canvas');
+      fresh.className = 'layer';
+      canvas.replaceWith(fresh);
+      el = fresh;
+      loadScene(fresh, c);
+    }, 1500);
+  }, { once: true });
   try {
     const stats = await scene.load();
     if (canvas !== el) { scene.destroy(); return; }
@@ -63,16 +86,20 @@ async function loadScene(canvas, c) {
     scene.destroy();
     canvas.__scene = null;
     if (canvas !== el) return;
-    // Fallback: the wallpaper's own preview image, so the desktop is never black.
-    const img = document.createElement('img');
-    img.className = 'layer fit-cover';
-    img.dataset.fallback = err.message;
-    img.src = c.previewUrl || '';
-    img.addEventListener('load', () => reveal(img), { once: true });
-    img.addEventListener('error', () => reveal(img), { once: true });
-    canvas.replaceWith(img);
-    el = img;
+    showPreview(canvas, c, err.message);
   }
+}
+
+/** Fallback: the wallpaper's own preview image, so the desktop is never black. */
+function showPreview(node, c, reason) {
+  const img = document.createElement('img');
+  img.className = 'layer fit-cover';
+  img.dataset.fallback = reason;
+  img.src = c.previewUrl || '';
+  img.addEventListener('load', () => reveal(img), { once: true });
+  img.addEventListener('error', () => reveal(img), { once: true });
+  node.replaceWith(img);
+  el = img;
 }
 
 function disposeNode(node) {
@@ -190,7 +217,7 @@ function sendWeb(node, withProps) {
 
 function applyScene(scene) {
   scene.setFps(cfg.fps ?? 30);
-  const rs = cfg.renderScale ?? 1;
+  const rs = (cfg.renderScale ?? 1) * ctxPenalty;
   const ad = cfg.adaptive !== false;
   if (scene.opts.renderScale !== rs || scene.opts.adaptive !== ad) scene.setQuality(rs, ad);
   scene.setAudio(effectiveVolume(), isMuted());
@@ -273,6 +300,8 @@ window.player.onConfig((c) => {
   // New wallpaper: stop audio capture until the new one asks for it.
   audioWanted = false;
   propsKey = '';
+  ctxLosses = 0;
+  ctxPenalty = 1;
   if (audioTimer) { clearInterval(audioTimer); audioTimer = null; }
   LuminaAudio.stop();
   el = build(c);
