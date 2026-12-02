@@ -112,6 +112,23 @@
 
   const ARG_NAMES = ['engine', 'thisLayer', 'thisScene', 'thisObject', 'input', 'shared', 'localStorage', 'console', 'createScriptProperties', 'Vec2', 'Vec3', 'Vec4', 'WEMath', 'WEColor', '__modules', 'MediaPlaybackEvent'];
 
+  const CURSOR_EVENTS = ['cursorEnter', 'cursorLeave', 'cursorMove', 'cursorDown', 'cursorUp', 'cursorClick'];
+
+  // Point-in-quad against the layer's scene-space corners (two triangles of the strip order).
+  function hitLayer(scene, l, x, y) {
+    if (!scene.corners || !l.size) return false;
+    let c;
+    try { c = scene.corners(l); } catch { return false; }
+    if (!c || c.length < 4) return false;
+    const tri = (a, b, d) => {
+      const s1 = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+      const s2 = (d[0] - b[0]) * (y - b[1]) - (d[1] - b[1]) * (x - b[0]);
+      const s3 = (a[0] - d[0]) * (y - d[1]) - (a[1] - d[1]) * (x - d[0]);
+      return (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0);
+    };
+    return tri(c[0], c[1], c[2]) || tri(c[2], c[1], c[3]);
+  }
+
   class ScriptHost {
     constructor(scene) {
       this.scene = scene;
@@ -157,9 +174,9 @@
         openUserShortcut: () => {},
       };
       this.input = {
-        get cursorWorldPosition() { const p = scene.pointer || [0.5, 0.5]; return new Vec3(p[0] * scene.sceneW, (1 - p[1]) * scene.sceneH, 0); },
+        get cursorWorldPosition() { const w = self.pointerWorld(); return new Vec3(w[0], w[1], 0); },
         get cursorScreenPosition() { const p = scene.pointer || [0.5, 0.5]; return new Vec2(p[0] * scene.canvas.width, p[1] * scene.canvas.height); },
-        cursorLeftDown: false,
+        get cursorLeftDown() { const p = scene.pointer; return !!(p && p[2] && p[3]); },
       };
       this.thisScene = {
         getLayer: (name) => { const l = scene.layers.find((x) => x.name === name); return l ? self.proxy(l) : null; },
@@ -286,6 +303,7 @@
       const s = { layer, prop, mod, errors: 0, inited: false };
       this.scripts.push(s);
       if (mod && ['mediaPropertiesChanged', 'mediaPlaybackChanged', 'mediaStatusChanged'].some((k) => typeof mod[k] === 'function')) this.scene.wantsMedia = true;
+      if (mod && CURSOR_EVENTS.some((k) => typeof mod[k] === 'function')) { s.cursor = true; this.scene.wantsPointer = true; }
       this.scene.animated = true;
     }
 
@@ -332,6 +350,43 @@
         }
         const r = this.run('update', s, this.getProp(s));
         if (r !== undefined) this.setProp(s, r);
+      }
+      this.dispatchPointer();
+    }
+
+    /** Cursor in scene units (y up), through the same cover-fit view the renderer uses. */
+    pointerWorld() {
+      const sc = this.scene;
+      const p = sc.pointer || [0.5, 0.5];
+      const v = sc.view;
+      if (!v) return [p[0] * sc.sceneW, (1 - p[1]) * sc.sceneH];
+      return [v.cx + ((p[0] - 0.5) * v.w) / v.s, v.cy + ((0.5 - p[1]) * v.h) / v.s];
+    }
+
+    /** WE cursor events (enter/leave/move/down/up/click) for scripts whose layer is under the cursor. */
+    dispatchPointer() {
+      const list = this.scripts.filter((s) => s.cursor && s.mod);
+      if (!list.length) return;
+      const sc = this.scene;
+      const p = sc.pointer || [0.5, 0.5, 0, 0];
+      const active = !!p[3]; // over the desktop, not over another window
+      const down = !!(p[2] && active);
+      const [wx, wy] = this.pointerWorld();
+      const ev = { worldPosition: new Vec3(wx, wy, 0), screenPosition: new Vec2(p[0] * sc.canvas.width, p[1] * sc.canvas.height) };
+      const moved = this.lastPtr && (this.lastPtr[0] !== wx || this.lastPtr[1] !== wy);
+      const pressed = down && !this.lastDown; const released = !down && this.lastDown;
+      this.lastPtr = [wx, wy]; this.lastDown = down;
+      for (const s of list) {
+        const l = s.layer;
+        const hit = active && !l.destroyed && sc.shown(l) && hitLayer(sc, l, wx, wy);
+        if (hit && !s.hover) { s.hover = true; this.run('cursorEnter', s, ev); } else if (!hit && s.hover) { s.hover = false; this.run('cursorLeave', s, ev); }
+        if (hit && moved) this.run('cursorMove', s, ev);
+        if (hit && pressed) { s.pressed = true; this.run('cursorDown', s, ev); }
+        if (released && s.pressed) {
+          s.pressed = false;
+          this.run('cursorUp', s, ev);
+          if (hit) this.run('cursorClick', s, ev);
+        }
       }
     }
 

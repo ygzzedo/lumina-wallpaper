@@ -209,6 +209,30 @@ function cursorPos() {
   return GetCursorPos(p) ? { x: p.x, y: p.y } : null;
 }
 
+const GetAsyncKeyState = user32.func('int16_t __stdcall GetAsyncKeyState(int key)');
+const WindowFromPoint = user32.func('intptr_t __stdcall WindowFromPoint(POINT p)');
+const GetAncestor = user32.func('intptr_t __stdcall GetAncestor(intptr_t hwnd, uint32_t flags)');
+const DESKTOP_SURFACE = new Set(['SysListView32', 'SHELLDLL_DefView', 'WorkerW', 'Progman']);
+
+/**
+ * Pointer state for interactive wallpapers: cursor position, left button, and whether the cursor
+ * is over the desktop itself (not over another application's window).
+ */
+function pointerState() {
+  const p = {};
+  if (!GetCursorPos(p)) return null;
+  const down = (GetAsyncKeyState(0x01) & 0x8000) !== 0;
+  let onDesktop = false;
+  try {
+    const h = n(WindowFromPoint({ x: p.x, y: p.y }));
+    if (h) {
+      const root = n(GetAncestor(h, 2 /* GA_ROOT */));
+      onDesktop = DESKTOP_SURFACE.has(className(h)) && DESKTOP_SURFACE.has(className(root || h));
+    }
+  } catch { /* keep false */ }
+  return { x: p.x, y: p.y, down, onDesktop };
+}
+
 /** Current static Windows wallpaper path. */
 function getStaticWallpaper() {
   const buf = Buffer.alloc(1040);
@@ -224,4 +248,4 @@ function setStaticWallpaper(file) {
   return !!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Buffer.from(String(file) + '\0', 'utf16le'), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
 }
 
-module.exports = { findDesktopHost, attach, position, metrics, hostAlive, refreshStaticWallpaper, foregroundInfo, hwndOf, cursorPos, getStaticWallpaper, setStaticWallpaper };
+module.exports = { findDesktopHost, attach, position, metrics, hostAlive, refreshStaticWallpaper, foregroundInfo, hwndOf, cursorPos, pointerState, getStaticWallpaper, setStaticWallpaper };

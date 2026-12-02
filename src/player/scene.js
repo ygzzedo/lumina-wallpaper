@@ -1339,7 +1339,7 @@
         // Depth: points behind the camera vanish, far ones shrink toward the centre.
         const depth = this.camDist - cz;
         if (depth < 1) continue;
-        const k = cz ? this.camDist / depth : 1;
+        const k = cz ? Math.min(4, this.camDist / depth) : 1; // capped: near-camera sprites would fill the screen
         const px = cz ? v.cx + (cx - v.cx) * k : cx;
         const py = cz ? v.cy + (cy - v.cy) * k : cy;
         const size = p.size * sc * k;

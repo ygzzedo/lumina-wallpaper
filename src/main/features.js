@@ -117,14 +117,15 @@ function startPointerFeed({ getWalls, isPaused }) {
     if (isPaused()) return;
     const scenes = [...getWalls().values()].filter((e) => e.ready && e.isScene && !e.state.paused);
     if (!scenes.length) return;
-    const c = desktop.cursorPos();
+    // Position + left button + "is the cursor over the desktop" (interactive wallpapers: hover/clicks).
+    const c = desktop.pointerState();
     if (!c) return;
-    const key = `${c.x},${c.y}`;
+    const key = `${c.x},${c.y},${c.down},${c.onDesktop}`;
     if (key === last) return;
     last = key;
     for (const e of scenes) {
       const p = e.phys;
-      e.win.webContents.send('player:pointer', [(c.x - p.x) / p.width, (c.y - p.y) / p.height]);
+      e.win.webContents.send('player:pointer', [(c.x - p.x) / p.width, (c.y - p.y) / p.height, c.down ? 1 : 0, c.onDesktop ? 1 : 0]);
     }
   }, 33);
 }
