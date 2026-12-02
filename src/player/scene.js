@@ -1,0 +1,1728 @@
+/* Experimental Wallpaper Engine scene renderer (WebGL2).
+ *
+ * Supports: image layers (with transforms, alignment, color, alpha, blending), solid layers,
+ * fullscreen/compose layers, sprite-sheet and MP4 textures, sounds, user property bindings and
+ * effects — WE's own effect shaders (from scene.pkg or the WE install) are translated to
+ * GLSL ES 3.00 at runtime; an effect that cannot be translated is skipped, never fatal.
+ * Not supported yet: particles, text layers, 3D models/lighting, puppet animation.
+ *
+ * Texture convention used everywhere: row 0 = top of the image = v 0 (like WE / Direct3D).
+ */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ helpers
+  const log = (...a) => console.log('[scene]', ...a);
+  const warn = (...a) => console.warn('[scene]', ...a);
+
+  const lenientJson = (t) => window.WeShaderCompat.lenientJson(t);
+
+  function lz4(src, outSize) {
+    const dst = new Uint8Array(outSize);
+    let s = 0;
+    let d = 0;
+    while (s < src.length) {
+      const token = src[s++];
+      let lit = token >> 4;
+      if (lit === 15) { let b; do { b = src[s++]; lit += b; } while (b === 255); }
+      dst.set(src.subarray(s, s + lit), d);
+      s += lit; d += lit;
+      if (s >= src.length || d >= outSize) break;
+      const off = src[s] | (src[s + 1] << 8);
+      s += 2;
+      let ml = token & 15;
+      if (ml === 15) { let b; do { b = src[s++]; ml += b; } while (b === 255); }
+      ml += 4;
+      let m = d - off;
+      for (let i = 0; i < ml && d < outSize; i++) dst[d++] = dst[m++];
+    }
+    return dst;
+  }
+
+  // ------------------------------------------------------------------ TEX parsing
+  function parseTex(buf) {
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    let o = 0;
+    const i32 = () => { const v = dv.getInt32(o, true); o += 4; return v; };
+    const f32 = () => { const v = dv.getFloat32(o, true); o += 4; return v; };
+    const nstr = () => { let s = ''; while (o < u8.length) { const c = u8[o++]; if (!c) break; s += String.fromCharCode(c); } return s; };
+    const m1 = nstr();
+    if (!m1.startsWith('TEXV')) throw new Error('not a TEX file');
+    nstr(); // TEXI0001
+    const format = i32(); const flags = i32();
+    const tw = i32(); const th = i32(); const iw = i32(); const ih = i32(); i32();
+    const cont = nstr(); // TEXB000x
+    const imageCount = i32();
+    let fif = -1;
+    let mp4 = false;
+    if (cont === 'TEXB0003') fif = i32();
+    else if (cont === 'TEXB0004') { fif = i32(); mp4 = i32() === 1; }
+    const images = [];
+    for (let im = 0; im < imageCount; im++) {
+      const mipCount = i32();
+      const mips = [];
+      for (let m = 0; m < mipCount; m++) {
+        const w = i32(); const h = i32();
+        let compressed = false; let rawSize = 0;
+        if (cont !== 'TEXB0001') { compressed = i32() === 1; rawSize = i32(); }
+        const size = i32();
+        mips.push({ w, h, compressed, rawSize, data: u8.subarray(o, o + size) });
+        o += size;
+      }
+      images.push(mips);
+    }
+    let frames = null;
+    if ((flags & 4) && o < u8.length) {
+      const fc = nstr();
+      const n = i32();
+      if (fc === 'TEXS0003') { i32(); i32(); }
+      if (fc === 'TEXS0002' || fc === 'TEXS0003') {
+        frames = [];
+        for (let i = 0; i < n; i++) {
+          const imageId = i32(); const time = f32();
+          const x = f32(); const y = f32(); const w = f32(); f32(); f32(); const h = f32();
+          frames.push({ imageId, time, x, y, w, h });
+        }
+      }
+    }
+    return { format, flags, tw, th, iw, ih, fif, mp4, images, frames };
+  }
+
+  // ------------------------------------------------------------------ shader translation
+  // See shader-compat.js (translation + compiler-guided repair).
+  const { parseAnnotations } = window.WeShaderCompat;
+
+  // ------------------------------------------------------------------ value helpers
+  function makeVal(props) {
+    const resolve = (v) => {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if (v.user != null && props) {
+          const name = typeof v.user === 'string' ? v.user : v.user.name;
+          const p = props[name];
+          if (p !== undefined) {
+            const pv = p && typeof p === 'object' && 'value' in p ? p.value : p;
+            if (typeof v.user === 'object' && v.user.condition !== undefined) return String(pv) === String(v.user.condition);
+            return pv;
+          }
+        }
+        return 'value' in v ? v.value : undefined;
+      }
+      return v;
+    };
+    const vec = (v, n, def) => {
+      v = resolve(v);
+      if (v == null || v === '') return def ? def.slice() : new Array(n).fill(0);
+      if (typeof v === 'number') return new Array(n).fill(v);
+      if (typeof v === 'boolean') return new Array(n).fill(v ? 1 : 0);
+      const a = String(v).trim().split(/[\s,]+/).map(Number);
+      while (a.length < n) a.push(def ? def[a.length] : a.length ? a[a.length - 1] : 0);
+      return a.slice(0, n).map((x) => (Number.isFinite(x) ? x : 0));
+    };
+    const num = (v, def) => { const r = resolve(v); const x = typeof r === 'boolean' ? (r ? 1 : 0) : Number(r); return r == null || r === '' || !Number.isFinite(x) ? def : x; };
+    const bool = (v, def) => { const r = resolve(v); return r == null ? def : r === true || r === 1 || r === '1' || r === 'true'; };
+    return { resolve, vec, num, bool };
+  }
+
+  // 'previous', 'prev' and the layer's own composite buffer all mean: output of the previous pass.
+  const isPrev = (n) => typeof n === 'string' && /^prev(ious)?$/i.test(n);
+
+  // ------------------------------------------------------------------ renderer
+  class WeScene {
+    constructor(canvas, base, opts = {}) {
+      this.canvas = canvas;
+      this.base = base; // e.g. lumina-we://w/<id>/vfs/
+      this.opts = opts;
+      this.props = opts.props || {};
+      this.V = makeVal(this.props);
+      this.fps = opts.fps ?? 30;
+      this.paused = false;
+      this.volume = 0.5;
+      this.muted = false;
+      this.textures = new Map();
+      this.pool = new Map();
+      this.programs = new Map();
+      this.layers = [];
+      this.sounds = [];
+      this.videos = [];
+      this.animated = false;
+      this.wantsAudio = false;
+      this.audio = { 16: [new Float32Array(16), new Float32Array(16)], 32: [new Float32Array(32), new Float32Array(32)], 64: [new Float32Array(64), new Float32Array(64)] };
+      this.start = performance.now();
+      this.raf = 0;
+      this.last = 0;
+      this.dirty = true;
+      this.stats = { layers: 0, effects: 0, effectsSkipped: 0, skipped: [], failures: [], compiled: [] };
+    }
+
+    url(rel) { return this.base + rel.split('/').map(encodeURIComponent).join('/'); }
+
+    async fetchBuf(rel) {
+      const r = await fetch(this.url(rel));
+      if (!r.ok) return null;
+      return r.arrayBuffer();
+    }
+
+    async fetchText(rel) {
+      const r = await fetch(this.url(rel));
+      return r.ok ? r.text() : null;
+    }
+
+    async fetchJson(rel) {
+      const t = await this.fetchText(rel);
+      return t == null ? null : lenientJson(t);
+    }
+
+    // ---------------------------------------------------------------- GL setup
+    initGl() {
+      const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'low-power' });
+      if (!gl) throw new Error('WebGL2 indisponível');
+      this.gl = gl;
+      this.s3tc = gl.getExtension('WEBGL_compressed_texture_s3tc');
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      this.vbo = gl.createBuffer();
+      this.vao = gl.createVertexArray();
+      gl.bindVertexArray(this.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, 4 * 5 * 4, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+      this.basic = this.compile(
+        '#version 300 es\nin vec3 a_Position; in vec2 a_TexCoord; out vec2 v; void main(){ v = a_TexCoord; gl_Position = vec4(a_Position, 1.0); }',
+        '#version 300 es\nprecision highp float; in vec2 v; uniform sampler2D t; uniform vec4 c; uniform int f; out vec4 o; void main(){ vec4 s = texture(t, v); if (f == 8) s = vec4(s.rrr, s.g); else if (f == 9) s = vec4(1.0, 1.0, 1.0, s.r); o = vec4(s.rgb * c.rgb, s.a * c.a); }',
+      );
+      this.basicLoc = { t: gl.getUniformLocation(this.basic, 't'), c: gl.getUniformLocation(this.basic, 'c'), f: gl.getUniformLocation(this.basic, 'f') };
+      this.white = this.solidTexture([255, 255, 255, 255]);
+      this.black = this.solidTexture([0, 0, 0, 255]);
+      this.whiteTex = { tex: this.white, w: 1, h: 1, tw: 1, th: 1, iw: 1, ih: 1, uvW: 1, uvH: 1 };
+      this.blackTex = { tex: this.black, w: 1, h: 1, tw: 1, th: 1, iw: 1, ih: 1, uvW: 1, uvH: 1 };
+    }
+
+    solidTexture(rgba) {
+      const gl = this.gl;
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba));
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      return t;
+    }
+
+    compile(vs, fs, quiet) {
+      const gl = this.gl;
+      const mk = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          const err = gl.getShaderInfoLog(s);
+          gl.deleteShader(s);
+          throw new Error(err);
+        }
+        return s;
+      };
+      const v = mk(gl.VERTEX_SHADER, vs);
+      const f = mk(gl.FRAGMENT_SHADER, fs);
+      const p = gl.createProgram();
+      gl.attachShader(p, v);
+      gl.attachShader(p, f);
+      gl.bindAttribLocation(p, 0, 'a_Position');
+      gl.bindAttribLocation(p, 1, 'a_TexCoord');
+      gl.linkProgram(p);
+      gl.deleteShader(v);
+      gl.deleteShader(f);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        const err = gl.getProgramInfoLog(p);
+        gl.deleteProgram(p);
+        if (!quiet) warn('link', err);
+        throw new Error(err);
+      }
+      return p;
+    }
+
+    // ---------------------------------------------------------------- textures
+    async texture(name) {
+      if (!name) return null;
+      // Compile-only test mode: no texture decoding, just plausible metadata.
+      if (this.opts.compileOnly) return { tex: this.white, w: 256, h: 256, tw: 256, th: 256, iw: 256, ih: 256, uvW: 1, uvH: 1 };
+      if (this.textures.has(name)) return this.textures.get(name);
+      const p = this.loadTexture(name).catch((err) => { warn('texture', name, err.message); return null; });
+      this.textures.set(name, p);
+      return p;
+    }
+
+    async loadTexture(name) {
+      const clean = name.replace(/\.(tex|png|jpg|jpeg)$/i, '');
+      let buf = await this.fetchBuf(`materials/${clean}.tex`);
+      if (buf) return this.uploadTex(parseTex(buf));
+      for (const ext of ['png', 'jpg', 'jpeg']) {
+        buf = await this.fetchBuf(`materials/${clean}.${ext}`);
+        if (buf) {
+          const probe = await createImageBitmap(new Blob([buf]));
+          const ow = probe.width; const oh = probe.height;
+          probe.close();
+          const bmp = await this.decodeImage(buf, ow, oh);
+          const out = this.uploadBitmap(bmp, bmp.width, bmp.height, false);
+          Object.assign(out, { tw: ow, th: oh, iw: ow, ih: oh });
+          return out;
+        }
+      }
+      throw new Error('não encontrada');
+    }
+
+    newTex(clamp) {
+      const gl = this.gl;
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      const wrap = clamp ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      return t;
+    }
+
+    mipmap() {
+      const gl = this.gl;
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    }
+
+    // Uploads `src` (w x h) at the top-left of an allocW x allocH texture.
+    uploadBitmap(src, w, h, clamp, allocW = w, allocH = h) {
+      const gl = this.gl;
+      const tex = this.newTex(clamp);
+      if (allocW !== w || allocH !== h) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, allocW, allocH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      }
+      this.mipmap();
+      return { tex, w: allocW, h: allocH, tw: allocW, th: allocH, iw: w, ih: h, uvW: w / allocW, uvH: h / allocH };
+    }
+
+    // Images bigger than they will ever appear on screen are decoded straight to on-screen size:
+    // identical pixels on the monitor, a fraction of the GPU memory.
+    async decodeImage(data, origW, origH) {
+      const s = this.texScale || 1;
+      const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
+      if (s < 0.95 && origW > 256 && origH > 256) Object.assign(opts, { resizeWidth: Math.max(1, Math.round(origW * s)), resizeHeight: Math.max(1, Math.round(origH * s)), resizeQuality: 'high' });
+      return createImageBitmap(new Blob([data]), opts);
+    }
+
+    async uploadTex(t) {
+      const gl = this.gl;
+      const clamp = !!(t.flags & 2);
+      const mip = t.images[0] && t.images[0][0];
+      if (!mip) throw new Error('sem imagem');
+      let data = mip.data;
+      if (mip.compressed) data = lz4(data, mip.rawSize);
+      // Video textures: flagged with 0x20 (and the payload is an MP4: "....ftyp").
+      const isMp4 = (t.flags & 32) || (data.length > 12 && data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70);
+      if (isMp4) t.mp4 = true;
+      const tw = Math.max(t.tw, mip.w);
+      const th = Math.max(t.th, mip.h);
+      let out;
+      if (t.mp4) {
+        out = await this.videoTexture(data, t, clamp);
+      } else if (t.fif !== -1) {
+        const bmp = await this.decodeImage(data, mip.w, mip.h);
+        const k = bmp.width / mip.w;
+        out = this.uploadBitmap(bmp, bmp.width, bmp.height, clamp, Math.max(bmp.width, Math.round(tw * k)), Math.max(bmp.height, Math.round(th * k)));
+        Object.assign(out, { tw, th, iw: t.iw, ih: t.ih });
+      } else {
+        const tex = this.newTex(clamp);
+        const fmt = t.format;
+        if (fmt === 0) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mip.w, mip.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+          this.mipmap();
+        } else if (fmt === 8) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, mip.w, mip.h, 0, gl.RG, gl.UNSIGNED_BYTE, data);
+          this.mipmap();
+        } else if (fmt === 9) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, mip.w, mip.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
+          this.mipmap();
+        } else if (fmt === 4 || fmt === 6 || fmt === 7) {
+          if (!this.s3tc) throw new Error('DXT não suportado pela GPU');
+          const internal = fmt === 4 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT : fmt === 6 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT3_EXT : this.s3tc.COMPRESSED_RGBA_S3TC_DXT1_EXT;
+          gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internal, mip.w, mip.h, 0, data);
+        } else {
+          throw new Error(`formato ${fmt} não suportado`);
+        }
+        out = { tex, w: mip.w, h: mip.h, tw: mip.w, th: mip.h, iw: t.iw, ih: t.ih, uvW: Math.min(1, t.iw / mip.w) || 1, uvH: Math.min(1, t.ih / mip.h) || 1 };
+      }
+      out.format = t.format;
+      if (t.frames && t.frames.length) {
+        out.frames = t.frames;
+        out.duration = t.frames.reduce((s, f) => s + f.time, 0);
+        if (t.frames.length > 1) this.animated = true;
+      }
+      return out;
+    }
+
+    async videoTexture(data, t, clamp) {
+      const gl = this.gl;
+      const video = document.createElement('video');
+      video.muted = true; video.loop = true; video.playsInline = true;
+      video.src = URL.createObjectURL(new Blob([data], { type: 'video/mp4' }));
+      await new Promise((res, rej) => { video.onloadeddata = res; video.onerror = () => rej(new Error('vídeo inválido')); });
+      video.play().catch(() => {});
+      const tex = this.newTex(clamp);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      const out = { tex, w: video.videoWidth, h: video.videoHeight, tw: video.videoWidth, th: video.videoHeight, iw: video.videoWidth, ih: video.videoHeight, uvW: 1, uvH: 1, video };
+      this.videos.push(out);
+      this.animated = true;
+      return out;
+    }
+
+    // ---------------------------------------------------------------- FBOs
+    /** Parses a WE puppet .mdl mesh (positions + UVs + u16 triangles). Bones/animation are not applied (rest pose). */
+    static parseMdl(buf) {
+      const b = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      let o = bytes.indexOf(0) + 1 + 12; // "MDLVxxxx\0", flags, two counters
+      o = bytes.indexOf(0, o) + 1; // material path
+      for (let p = o; p < o + 96 && p + 8 <= buf.byteLength; p++) {
+        const V = b.getUint32(p, true);
+        if (V < 52 || p + 8 + V > buf.byteLength) continue;
+        const I = b.getUint32(p + 4 + V, true);
+        if (!I || I % 6 || p + 8 + V + I > buf.byteLength) continue;
+        for (const s of [52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96]) {
+          if (V % s) continue;
+          const nv = V / s;
+          const idx = new Uint16Array(I / 2);
+          let mx = 0;
+          for (let k = 0; k < idx.length; k++) { idx[k] = b.getUint16(p + 8 + V + k * 2, true); if (idx[k] > mx) mx = idx[k]; }
+          if (mx >= nv || mx < nv * 0.5) continue;
+          const vtx = new Float32Array(nv * 4);
+          for (let i = 0; i < nv; i++) {
+            const q = p + 4 + i * s;
+            vtx[i * 4] = b.getFloat32(q, true); vtx[i * 4 + 1] = b.getFloat32(q + 4, true);
+            vtx[i * 4 + 2] = b.getFloat32(q + s - 8, true); vtx[i * 4 + 3] = b.getFloat32(q + s - 4, true);
+          }
+          return { vtx, idx };
+        }
+      }
+      return null;
+    }
+
+    async bakePuppet(path, tex) {
+      const buf = await this.fetchBuf(path);
+      const mesh = buf && WeScene.parseMdl(buf);
+      if (!mesh) throw new Error('malha do puppet não reconhecida');
+      const gl = this.gl;
+      const w = tex.iw || tex.w; const h = tex.ih || tex.h;
+      if (!this.puppetProg) {
+        this.puppetProg = this.compile(
+          '#version 300 es\nin vec2 p; in vec2 u; uniform vec2 half; uniform int mode; out vec2 v;\nvoid main(){ v = u; gl_Position = mode == 1 ? vec4(p, 0.0, 1.0) : vec4(p.x / half.x, -p.y / half.y, 0.0, 1.0); }',
+          '#version 300 es\nprecision highp float; in vec2 v; uniform sampler2D t; uniform int mode; uniform vec2 uvs; out vec4 o;\nvoid main(){ if (mode == 1) { vec4 c = texture(t, v); o = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); } else { vec4 c = texture(t, v * uvs); o = vec4(c.rgb * c.a, c.a); } }');
+        gl.bindAttribLocation(this.puppetProg, 0, 'p');
+        gl.bindAttribLocation(this.puppetProg, 1, 'u');
+        gl.linkProgram(this.puppetProg);
+      }
+      const prog = this.puppetProg;
+      const U = (n) => gl.getUniformLocation(prog, n);
+      const vp = gl.getParameter(gl.VIEWPORT);
+      const pre = this.fbo(w, h);
+      const out = this.fbo(w, h);
+      const vao = gl.createVertexArray();
+      const vb = gl.createBuffer(); const ib = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.vtx, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.idx, gl.STATIC_DRAW);
+      gl.useProgram(prog);
+      // 1) parts in index order, premultiplied "over" blending
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pre.fb);
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+      gl.uniform1i(U('t'), 0); gl.uniform1i(U('mode'), 0);
+      gl.uniform2f(U('half'), w / 2, h / 2); gl.uniform2f(U('uvs'), tex.uvW || 1, tex.uvH || 1);
+      gl.drawElements(gl.TRIANGLES, mesh.idx.length, gl.UNSIGNED_SHORT, 0);
+      // 2) back to straight alpha like every other layer texture
+      const quad = new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+      gl.disable(gl.BLEND);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindTexture(gl.TEXTURE_2D, pre.tex);
+      gl.uniform1i(U('mode'), 1);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      gl.bindVertexArray(this.vao);
+      gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao);
+      this.freeFbo(pre);
+      gl.deleteFramebuffer(out.fb);
+      return { ...tex, tex: out.tex, tw: w, th: h, iw: w, ih: h, w, h, uvW: 1, uvH: 1, format: 0, frames: null };
+    }
+
+    fbo(w, h) {
+      const gl = this.gl;
+      w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
+      const tex = this.newTex(true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { fb, tex, w, h, tw: w, th: h, iw: w, ih: h, uvW: 1, uvH: 1 };
+    }
+
+    freeFbo(f) {
+      if (!f) return;
+      this.gl.deleteFramebuffer(f.fb);
+      this.gl.deleteTexture(f.tex);
+    }
+
+    // ---------------------------------------------------------------- effect programs
+    async effectProgram(shaderName, defines, annotationsOut) {
+      const key = shaderName + JSON.stringify(defines);
+      if (this.programs.has(key)) return this.programs.get(key);
+      const p = (async () => {
+        const vsRaw = await this.shaderSource(`shaders/${shaderName}.vert`);
+        const fsRaw = await this.shaderSource(`shaders/${shaderName}.frag`);
+        if (vsRaw == null || fsRaw == null) throw new Error(`shader ${shaderName} não encontrado`);
+        // Translation + compiler-guided repair (shader-compat.js).
+        try {
+          const r = window.WeShaderCompat.buildProgram(this.gl, vsRaw, fsRaw, defines);
+          if (r.repairs) this.stats.repaired = (this.stats.repaired || 0) + 1;
+          // Shaders that write a_Position straight to gl_Position expect normalized coordinates.
+          r.program.__ndc = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(vsRaw);
+          return r.program;
+        } catch (err) {
+          // Too many varyings for this GPU (WebGL limit): fall back to the effect's own lower
+          // quality options (e.g. fewer frequency bands) instead of dropping the effect.
+          if (!/pack varying/i.test(err.message)) throw err;
+          const ann = window.WeShaderCompat.parseAnnotations(vsRaw + '\n' + fsRaw);
+          for (const [combo, opts] of Object.entries(ann.comboOptions)) {
+            const curVal = Number(defines[combo]);
+            for (const v of opts.filter((x) => x < curVal).sort((a, b) => b - a)) {
+              try {
+                const r = window.WeShaderCompat.buildProgram(this.gl, vsRaw, fsRaw, { ...defines, [combo]: v });
+                this.stats.degraded = (this.stats.degraded || 0) + 1;
+                warn(`efeito ${shaderName}: ${combo} reduzido de ${curVal} para ${v} (limite da GPU)`);
+                return r.program;
+              } catch { /* try a smaller value */ }
+            }
+          }
+          throw err;
+        }
+      })();
+      this.programs.set(key, p);
+      return p;
+    }
+
+    async shaderSource(rel, depth = 0, seen = new Set()) {
+      let src = await this.fetchText(rel);
+      if (src == null) return null;
+      // Normalise line endings first: with CRLF, `^\s*` would swallow the previous newline and glue
+      // the next line onto a comment.
+      src = src.replace(/\r\n?/g, '\n');
+      if (!src.endsWith('\n')) src += '\n';
+      if (depth > 8) return src;
+      const includes = [...src.matchAll(/^[ \t]*#[ \t]*include[ \t]+"([^"]+)"/gm)];
+      for (const m of includes) {
+        // Each header is included once per shader (WE headers have no include guards).
+        const key = m[1].toLowerCase();
+        let inc = '';
+        if (!seen.has(key)) { seen.add(key); inc = (await this.shaderSource(`shaders/${m[1]}`, depth + 1, seen)) || ''; }
+        src = src.replace(m[0], inc);
+      }
+      return src;
+    }
+
+    async annotationsFor(shaderName) {
+      const key = 'ann:' + shaderName;
+      if (!this.programs.has(key)) {
+        this.programs.set(key, (async () => {
+          const vs = (await this.shaderSource(`shaders/${shaderName}.vert`)) || '';
+          const fs = (await this.shaderSource(`shaders/${shaderName}.frag`)) || '';
+          const a = parseAnnotations(vs + '\n' + fs);
+          return a;
+        })());
+      }
+      return this.programs.get(key);
+    }
+
+    // ---------------------------------------------------------------- scene loading
+    async load() {
+      this.initGl();
+      const sceneFile = this.opts.sceneFile || 'scene.json';
+      const scene = await this.fetchJson(sceneFile);
+      if (!scene) throw new Error(`${sceneFile} não encontrado`);
+      this.scripts = new window.WeSceneExtras.ScriptHost(this);
+      this.particleSystems = [];
+      // 3D scenes (models, lights, perspective camera) can't be drawn faithfully by this 2D renderer;
+      // failing here makes the player show the wallpaper's own preview instead of a broken frame.
+      if ((scene.objects || []).some((o) => o.model) || (scene.general && scene.general.orthogonalprojection === null)) {
+        throw new Error('cena 3D');
+      }
+      const g = scene.general || {};
+      const V = this.V;
+      const ortho = g.orthogonalprojection;
+      if (ortho && typeof ortho === 'object' && !ortho.auto) {
+        this.sceneW = Number(ortho.width) || 1920;
+        this.sceneH = Number(ortho.height) || 1080;
+      } else {
+        this.sceneW = 1920; this.sceneH = 1080;
+        if (!ortho) warn('cena com câmera em perspectiva: renderizando como 2D');
+      }
+      this.clear = V.vec(g.clearcolor, 3, [0, 0, 0]);
+      // Perspective distance for depth-placed particles (WE: fov over the scene height).
+      this.camDist = (this.sceneH / 2) / Math.tan(((V.num(g.fov, 50) || 50) * Math.PI) / 360);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = Math.max(1, this.canvas.clientWidth * dpr);
+      const ch = Math.max(1, this.canvas.clientHeight * dpr);
+      this.texScale = Math.min(1, Math.max(cw / this.sceneW, ch / this.sceneH));
+      // Mouse parallax (camera follows the cursor, layers shift by their parallax depth).
+      this.parallax = g.cameraparallax ? {
+        amount: V.num(g.cameraparallaxamount, 0.5),
+        delay: V.num(g.cameraparallaxdelay, 0.1),
+        mouse: V.num(g.cameraparallaxmouseinfluence, 0.5),
+        cur: [0, 0],
+      } : null;
+      if (this.parallax) this.wantsPointer = true;
+      for (const obj of scene.objects || []) {
+        try {
+          if (obj.image) await this.addImage(obj);
+          else if (obj.sound) this.addSound(obj);
+          else if (obj.particle) await this.addParticles(obj);
+          else if (obj.text) await this.addText(obj);
+          else if (obj.model) this.stats.skipped.push('modelos 3D');
+          else if (obj.origin !== undefined || obj.scale !== undefined) this.registerNode(this.baseLayer(obj, 'group'), obj);
+        } catch (err) {
+          warn('objeto ignorado', obj.name, err.message);
+          this.stats.skipped.push(`${obj.particle ? 'partícula' : obj.text ? 'texto' : 'objeto'}: ${err.message}`.slice(0, 120));
+        }
+      }
+      // Layers referenced by other layers' effects keep their composited output.
+      const refs = new Set();
+      for (const l of this.layers) for (const e of l.effects) for (const p of e.passes) for (const tx of p.textures || []) { const m = typeof tx === 'string' && /^_rt_imageLayerComposite_(\d+)_/i.exec(tx); if (m) refs.add(m[1]); }
+      for (const l of this.layers) if (refs.has(String(l.objId))) l.keepComposite = true;
+      this.stats.layers = this.layers.length;
+      this.stats.skipped = [...new Set(this.stats.skipped)];
+      if (!this.layers.length) throw new Error('nenhuma camada renderizável');
+      this.resize();
+      this.loaded = true;
+      log('carregada', JSON.stringify(this.stats));
+      return this.stats;
+    }
+
+    addSound(obj) {
+      if (this.opts.compileOnly) return;
+      const V = this.V;
+      if (V.bool(obj.visible, true) === false) return;
+      const files = Array.isArray(obj.sound) ? obj.sound : [obj.sound];
+      if (!files.length) return;
+      const a = new Audio();
+      const vol = Math.max(0, Math.min(1, V.num(obj.volume, 1)));
+      const random = String(obj.playbackmode || 'loop').toLowerCase() === 'random';
+      let idx = random ? Math.floor(Math.random() * files.length) : 0;
+      a.src = this.url(files[idx]);
+      a.loop = files.length === 1 || !random;
+      a.addEventListener('ended', () => {
+        idx = random ? Math.floor(Math.random() * files.length) : (idx + 1) % files.length;
+        a.src = this.url(files[idx]);
+        if (!this.paused) a.play().catch(() => {});
+      });
+      this.sounds.push({ el: a, vol });
+    }
+
+    async addImage(obj) {
+      const V = this.V;
+      const modelPath = String(obj.image);
+      const model = await this.fetchJson(modelPath);
+      if (!model) throw new Error('modelo não encontrado');
+      const util = /models\/util\/(\w+)/.exec(modelPath);
+      const kind = util ? util[1] : 'image';
+      if (util && !['solidlayer', 'fullscreenlayer', 'composelayer', 'projectlayer'].includes(kind)) throw new Error(`camada ${kind} não suportada`);
+
+      const material = model.material ? await this.fetchJson(model.material) : null;
+      const pass = material && material.passes && material.passes[0] ? material.passes[0] : {};
+      let tex = null;
+      if (kind === 'image') {
+        const texName = (pass.textures || [])[0];
+        if (!texName || /^_rt_/i.test(texName)) throw new Error('camada sem textura própria');
+        tex = await this.texture(texName);
+        if (!tex) throw new Error('textura indisponível');
+        // Puppet warp: the texture is an atlas of parts that the MDL mesh puts back together.
+        if (model.puppet && !this.opts.compileOnly) {
+          try { tex = (await this.bakePuppet(String(model.puppet), tex)) || tex; } catch (err) { warn('puppet', String(err.message).slice(0, 160)); }
+        }
+      } else if (kind === 'solidlayer') {
+        tex = this.whiteTex;
+      }
+
+      const sizeDef = model.width && model.height ? [Number(model.width), Number(model.height)] : tex ? [tex.iw || tex.w, tex.ih || tex.h] : [this.sceneW, this.sceneH];
+      let size = V.vec(obj.size, 2, sizeDef);
+      if (!size[0] || !size[1]) size = sizeDef;
+      if (kind === 'fullscreenlayer' || kind === 'projectlayer') size = [this.sceneW, this.sceneH];
+
+      const layer = {
+        name: obj.name,
+        kind,
+        tex,
+        visible: obj.visible,
+        origin: V.vec(obj.origin, 3, obj.parent != null ? [0, 0, 0] : [this.sceneW / 2, this.sceneH / 2, 0]),
+        scale: V.vec(obj.scale, 3, [1, 1, 1]),
+        angles: V.vec(obj.angles, 3, [0, 0, 0]),
+        size,
+        alignment: String(V.resolve(obj.alignment) || 'center').toLowerCase(),
+        color: V.vec(obj.color, 3, [1, 1, 1]),
+        alpha: V.num(obj.alpha, 1),
+        brightness: V.num(obj.brightness, 1),
+        blending: String(pass.blending || 'translucent').toLowerCase(),
+        effects: [],
+      };
+      if (kind === 'fullscreenlayer' || kind === 'projectlayer') layer.origin = [this.sceneW / 2, this.sceneH / 2, 0];
+      if (kind !== 'image' && kind !== 'solidlayer') this.needsSceneCopy = true;
+
+      for (const eff of obj.effects || []) {
+        try {
+          const e = await this.loadEffect(eff);
+          if (e) layer.effects.push(e);
+        } catch (err) {
+          this.stats.effectsSkipped++;
+          this.stats.failures.push({ effect: eff.file, error: String(err.message).slice(0, 600) });
+          warn('efeito ignorado', eff.file, String(err.message).slice(0, 300));
+        }
+      }
+      if (kind !== 'image' && kind !== 'solidlayer' && !layer.effects.length) return; // compose layer without effects does nothing
+      layer.modelPath = modelPath;
+      this.registerNode(layer, obj);
+      // Layers whose material has its own shader (flag, retro, gradients...) render it as a base pass.
+      const shader = String(pass.shader || '');
+      if (kind === 'image' && shader && !/^generic(image|particle)/i.test(shader) && shader !== 'flat') {
+        try { layer.basePass = await this.buildPass(pass, {}, { base: true }); } catch (err) { warn('material', shader, String(err.message).slice(0, 200)); }
+      }
+      layer.originalOrigin = layer.origin.slice();
+      layer.parallaxDepth = V.vec(obj.parallaxDepth, 2, [0, 0]);
+      // Photoshop-style layer blend mode (WE's ApplyBlending from common_blending.h).
+      const blendMode = Number(V.resolve(obj.colorBlendMode)) || Number((pass.combos || {}).BLENDMODE) || 0;
+      if (blendMode > 0) {
+        try {
+          layer.blendProgram = await this.blendProgram(blendMode);
+          this.needsSceneCopy = true;
+        } catch (err) { warn('modo de mistura', blendMode, err.message); }
+      }
+      this.layers.push(layer);
+      this.attachScripts(layer, obj);
+    }
+
+    /** Binds SceneScript property scripts (origin, scale, angles, alpha, visible, color, text...). */
+    attachScripts(layer, obj) {
+      if (this.opts.compileOnly) return;
+      for (const [prop, spec] of Object.entries(obj)) {
+        if (spec && typeof spec === 'object' && typeof spec.script === 'string') this.scripts.add(layer, prop, spec);
+      }
+    }
+
+    async blendProgram(mode) {
+      const key = 'blend:' + mode;
+      if (!this.programs.has(key)) {
+        this.programs.set(key, (async () => {
+          const vs = `attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvarying vec2 v_Screen;\nvoid main() {\n  v_TexCoord = a_TexCoord;\n  v_Screen = vec2(a_Position.x * 0.5 + 0.5, 0.5 - a_Position.y * 0.5);\n  gl_Position = vec4(a_Position, 1.0);\n}\n`;
+          const fs = await this.resolveIncludes(`#include "common.h"\n#include "common_blending.h"\nuniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nuniform vec4 g_Color4;\nvarying vec2 v_TexCoord;\nvarying vec2 v_Screen;\nvoid main() {\n  vec4 c = texSample2D(g_Texture0, v_TexCoord);\n  float a = c.a * g_Color4.a;\n  vec3 bg = texSample2D(g_Texture1, v_Screen).rgb;\n  gl_FragColor = vec4(ApplyBlending(BLENDMODE, bg, c.rgb * g_Color4.rgb, a), 1.0);\n}\n`);
+          const r = window.WeShaderCompat.buildProgram(this.gl, vs, fs, { BLENDMODE: mode });
+          const gl = this.gl;
+          return { program: r.program, t0: gl.getUniformLocation(r.program, 'g_Texture0'), t1: gl.getUniformLocation(r.program, 'g_Texture1'), color: gl.getUniformLocation(r.program, 'g_Color4') };
+        })());
+      }
+      return this.programs.get(key);
+    }
+
+    async resolveIncludes(text, seen = new Set()) {
+      for (const m of [...text.matchAll(/^[ \t]*#[ \t]*include[ \t]+"([^"]+)"/gm)]) {
+        const k = m[1].toLowerCase();
+        let inc = '';
+        if (!seen.has(k)) { seen.add(k); inc = (await this.shaderSource(`shaders/${m[1]}`, 1, seen)) || ''; }
+        text = text.replace(m[0], inc);
+      }
+      return text;
+    }
+
+    /** Scene graph node: id, parent, propagation and keyframe-animated properties. */
+    registerNode(node, obj) {
+      if (!this.nodes) this.nodes = new Map();
+      node.objId = obj.id;
+      node.parentId = obj.parent != null ? obj.parent : null;
+      node.noPropagation = !!obj.disablepropagation;
+      node.animProps = {};
+      for (const k of ['origin', 'scale', 'angles', 'alpha', 'color', 'brightness', 'visible']) {
+        const v = obj[k];
+        if (v && typeof v === 'object' && v.animation && v.animation.c0) { node.animProps[k] = v.animation; this.animated = true; }
+      }
+      // Base values: "relative" animations add their keyframes on top of these.
+      node.animBase = {};
+      for (const k of Object.keys(node.animProps)) node.animBase[k] = Array.isArray(node[k]) ? node[k].slice() : node[k];
+      if (obj.id != null) this.nodes.set(String(obj.id), node);
+    }
+
+    /** Evaluates a WE keyframe animation (channels c0..c3, frames at options.fps). */
+    evalAnim(anim, time) {
+      const o = anim.options || {};
+      const fps = Number(o.fps) || 30;
+      const len = Number(o.length) || 1;
+      let fr = time * fps;
+      const mode = String(o.mode || 'loop');
+      if (mode === 'single') fr = Math.min(fr, len);
+      else if (mode === 'mirror') { const m = fr % (2 * len); fr = m > len ? 2 * len - m : m; }
+      else fr %= len;
+      const out = [];
+      for (let c = 0; c < 4; c++) {
+        const keys = anim['c' + c];
+        if (!Array.isArray(keys) || !keys.length) break;
+        let a = keys[0];
+        let b = keys[keys.length - 1];
+        if (fr <= a.frame) { out.push(Number(a.value)); continue; }
+        if (fr >= b.frame) { out.push(Number(b.value)); continue; }
+        for (let i = 0; i < keys.length - 1; i++) if (fr >= keys[i].frame && fr <= keys[i + 1].frame) { a = keys[i]; b = keys[i + 1]; break; }
+        const tt = (fr - a.frame) / ((b.frame - a.frame) || 1);
+        const e = tt * tt * (3 - 2 * tt); // eased like WE's default bezier handles
+        out.push(Number(a.value) + (Number(b.value) - Number(a.value)) * e);
+      }
+      return out;
+    }
+
+    applyAnimations(time) {
+      for (const n of this.nodes ? this.nodes.values() : []) {
+        for (const [k, anim] of Object.entries(n.animProps || {})) {
+          const v = this.evalAnim(anim, time);
+          if (!v.length) continue;
+          const base = n.animBase ? n.animBase[k] : undefined;
+          const rel = !!anim.relative;
+          if (k === 'alpha' || k === 'brightness') n[k] = rel ? (Number(base) || 0) + v[0] : v[0];
+          else if (k === 'visible') n.visible = v[0] >= 0.5;
+          else {
+            const cur = (Array.isArray(base) ? base : n[k]).slice();
+            for (let i = 0; i < v.length && i < cur.length; i++) cur[i] = rel ? cur[i] + v[i] : v[i];
+            n[k] = cur;
+          }
+        }
+      }
+    }
+
+    /** World transform through the parent chain (cached per frame). */
+    world(n) {
+      if (n.__wf === this.frameNo && n.__w) return n.__w;
+      const own = { o: [n.origin[0], n.origin[1]], s: [n.scale[0], n.scale[1]], a: n.angles[2] || 0 };
+      const p = n.parentId != null && this.nodes ? this.nodes.get(String(n.parentId)) : null;
+      let w = own;
+      if (p && p !== n && !n.__walking) {
+        n.__walking = true;
+        const pw = this.world(p);
+        n.__walking = false;
+        const lx = own.o[0] * pw.s[0]; const ly = own.o[1] * pw.s[1];
+        const c = Math.cos(-pw.a); const sn = Math.sin(-pw.a);
+        w = { o: [pw.o[0] + lx * c - ly * sn, pw.o[1] + lx * sn + ly * c], s: [pw.s[0] * own.s[0], pw.s[1] * own.s[1]], a: pw.a + own.a };
+      }
+      n.__wf = this.frameNo;
+      n.__w = w;
+      return w;
+    }
+
+    /** Visible when it and (unless propagation is disabled) its ancestors are visible. */
+    shown(n, depth = 0) {
+      if (this.V.bool(n.visible, true) === false) return false;
+      if (depth > 32 || n.noPropagation) return true;
+      const p = n.parentId != null && this.nodes ? this.nodes.get(String(n.parentId)) : null;
+      return p && p !== n ? this.shown(p, depth + 1) : true;
+    }
+
+    baseLayer(obj, kind) {
+      const V = this.V;
+      return {
+        name: obj.name,
+        kind,
+        visible: obj.visible,
+        origin: V.vec(obj.origin, 3, obj.parent != null ? [0, 0, 0] : [this.sceneW / 2, this.sceneH / 2, 0]),
+        scale: V.vec(obj.scale, 3, [1, 1, 1]),
+        angles: V.vec(obj.angles, 3, [0, 0, 0]),
+        alignment: String(V.resolve(obj.alignment) || 'center').toLowerCase(),
+        color: V.vec(obj.color, 3, [1, 1, 1]),
+        alpha: V.num(obj.alpha, 1),
+        brightness: V.num(obj.brightness, 1),
+        parallaxDepth: V.vec(obj.parallaxDepth, 2, [0, 0]),
+        effects: [],
+      };
+    }
+
+    async addText(obj) {
+      const V = this.V;
+      const layer = this.baseLayer(obj, 'text');
+      const t = obj.text;
+      layer.textValue = t && typeof t === 'object' ? (V.resolve(t) ?? '') : (t ?? '');
+      layer.pointsize = V.num(obj.pointsize, 32);
+      layer.padding = V.num(obj.padding, 0);
+      layer.halign = String(V.resolve(obj.horizontalalign) || 'center').toLowerCase();
+      layer.valign = String(V.resolve(obj.verticalalign) || 'center').toLowerCase();
+      layer.box = obj.size != null ? V.vec(obj.size, 2, [0, 0]) : null;
+      layer.blending = 'translucent';
+      layer.family = this.opts.compileOnly ? 'sans-serif' : await window.WeSceneExtras.loadFont(this, V.resolve(obj.font));
+      this.registerNode(layer, obj);
+      layer.size = [1, 1];
+      layer.originalOrigin = layer.origin.slice();
+      for (const eff of obj.effects || []) {
+        try { const e = await this.loadEffect(eff); if (e) layer.effects.push(e); } catch (err) {
+          this.stats.effectsSkipped++;
+          this.stats.failures.push({ effect: eff.file, error: String(err.message).slice(0, 600) });
+        }
+      }
+      this.layers.push(layer);
+      this.attachScripts(layer, obj);
+      this.animated = true;
+    }
+
+    async addParticles(obj) {
+      const V = this.V;
+      const def = await this.fetchJson(String(obj.particle));
+      if (!def) throw new Error('definição de partículas não encontrada');
+      const material = def.material ? await this.fetchJson(def.material) : null;
+      const pass = (material && material.passes && material.passes[0]) || {};
+      const texName = (pass.textures || [])[0];
+      const tex = texName ? await this.texture(texName) : this.whiteTex;
+      const layer = this.baseLayer(obj, 'particle');
+      layer.tex = tex || this.whiteTex;
+      layer.blending = String(pass.blending || 'translucent').toLowerCase();
+      layer.size = [1, 1];
+      layer.overbright = V.num((pass.constantshadervalues || {}).ui_editor_properties_overbright, 1);
+      if (Number((pass.combos || {}).REFRACT) && (pass.textures || [])[1]) {
+        layer.refract = await this.texture(pass.textures[1]);
+        if (layer.refract) this.needsSceneCopy = true;
+      }
+      // Wallpaper-specific particle shaders (colour blends, soft focus...) run through the compat layer.
+      const psh = String(pass.shader || '');
+      if (psh && !/^generic(rope)?particle$/i.test(psh)) {
+        try {
+          layer.customPass = await this.buildPass({ ...pass, combos: { THICKFORMAT: 0, ...(pass.combos || {}) } }, {}, { base: true });
+        } catch (err) { warn('partícula', psh, String(err.message).slice(0, 200)); }
+      }
+      layer.originalOrigin = layer.origin.slice();
+      if (!this.opts.compileOnly) layer.ps = new window.WeSceneExtras.ParticleSystem(this, def, obj, layer.tex, layer.blending);
+      this.registerNode(layer, obj);
+      this.layers.push(layer);
+      this.attachScripts(layer, obj);
+      this.animated = true;
+    }
+
+    /** Builds one shader pass (effect pass or a layer's own material) from material + instance data. */
+    async buildPass(mp, ip, opts = {}) {
+      const V = this.V;
+      const ann = await this.annotationsFor(mp.shader);
+      // Combos: shader defaults < material < instance; texture-driven combos (e.g. MASK).
+      const defines = { ...ann.combos, ...(mp.combos || {}), ...(ip.combos || {}) };
+      const texNames = [];
+      for (let slot = 0; slot < 8; slot++) {
+        const uname = `g_Texture${slot}`;
+        const meta = ann.uniforms[uname];
+        const explicit = (ip.textures && ip.textures[slot]) || (mp.textures && mp.textures[slot]) || null;
+        texNames[slot] = explicit || (meta && meta.default) || null;
+        if (meta && meta.combo) {
+          if (!(meta.combo in (ip.combos || {})) && !(meta.combo in (mp.combos || {}))) defines[meta.combo] = explicit ? 1 : 0;
+        }
+      }
+      for (const k of Object.keys(defines)) defines[k] = Number(V.resolve(defines[k])) || 0;
+      const program = await this.effectProgram(mp.shader, defines);
+      this.stats.compiled.push(mp.shader + " " + JSON.stringify(defines));
+      // Constant values: shader defaults < material < instance, keyed by the "material" name.
+      const consts = { ...(mp.constantshadervalues || {}), ...(ip.constantshadervalues || {}) };
+      // usershadervalues: shader constant <- user property (e.g. flag colours from the scheme colour).
+      // Keys are user property names, values are the shader constants ("material" names) they drive.
+      for (const [prop, constName] of Object.entries({ ...(mp.usershadervalues || {}), ...(ip.usershadervalues || {}) })) consts[constName] = { user: prop, value: consts[constName] };
+      const values = {};
+      for (const [uname, meta] of Object.entries(ann.uniforms)) {
+        if (!meta.material && meta.default === undefined) continue;
+        let raw = meta.material && consts[meta.material] !== undefined ? consts[meta.material] : meta.default;
+        if (meta.material && consts[meta.material] === undefined) {
+          const k = Object.keys(consts).find((x) => x.toLowerCase() === String(meta.material).toLowerCase());
+          if (k) raw = consts[k];
+        }
+        if (raw === undefined) continue;
+        values[uname] = V.vec(raw, 16).slice(0, 16);
+      }
+      const textures = [];
+      for (let slot = 0; slot < 8; slot++) {
+        const n = texNames[slot];
+        if (slot === 0 && !opts.base && !(ip.textures && ip.textures[0])) { textures[slot] = 'previous'; continue; }
+        if (!n) continue;
+        textures[slot] = /^_rt_/i.test(n) ? n : await this.texture(n);
+      }
+      for (const bd of opts.bind || []) textures[bd.index] = bd.name;
+      if (textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.needsSceneCopy = true;
+      if ((defines.AUDIOPROCESSING | 0) > 0) this.wantsAudio = true;
+      return { program, values, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
+    }
+
+    async loadEffect(inst) {
+      const V = this.V;
+      const effect = await this.fetchJson(inst.file);
+      if (!effect) throw new Error('effect.json não encontrado');
+      const fbos = {};
+      for (const f of effect.fbos || []) fbos[f.name] = { scale: Number(f.scale) || 1 };
+      const passes = [];
+      const instPasses = inst.passes || [];
+      for (let i = 0; i < (effect.passes || []).length; i++) {
+        const ep = effect.passes[i];
+        if (ep.command === 'copy') { passes.push({ copy: true, source: ep.source, target: ep.target }); continue; }
+        if (!ep.material) continue;
+        const mat = await this.fetchJson(ep.material);
+        const mp = mat && mat.passes && mat.passes[0];
+        if (!mp || !mp.shader) throw new Error('material sem shader');
+        const ip = instPasses[i] || {};
+        const pass = await this.buildPass(mp, ip, { bind: ep.bind });
+        pass.target = ep.target || null;
+        passes.push(pass);
+
+      }
+      if (!passes.length) return null;
+      this.stats.effects++;
+      return { name: effect.name || inst.file, visible: inst.visible, passes, fbos };
+    }
+
+    // ---------------------------------------------------------------- frame
+    resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      // Internal render scale: user quality preset x adaptive scale (heavy scenes drop resolution
+      // before they drop frames; the final blit upscales smoothly).
+      const rs = Math.max(0.35, Math.min(1, (this.opts.renderScale ?? 1) * (this.dynScale ?? 1)));
+      const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr * rs));
+      const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr * rs));
+      if (this.canvas.width === w && this.canvas.height === h && this.sceneFbo) return;
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.freeFbo(this.sceneFbo);
+      this.freeFbo(this.sceneCopy);
+      this.sceneFbo = this.fbo(w, h);
+      this.sceneCopy = this.needsSceneCopy ? this.fbo(w, h) : null;
+      // Cover-fit the scene into the screen (like WE's default).
+      const s = Math.max(w / this.sceneW, h / this.sceneH);
+      this.view = { s, w, h, cx: this.sceneW / 2, cy: this.sceneH / 2 };
+      this.clearPool();
+      this.dirty = true;
+    }
+
+    toNdc(x, y) {
+      const v = this.view;
+      return [((x - v.cx) * v.s) / (v.w / 2), ((y - v.cy) * v.s) / (v.h / 2)];
+    }
+
+    corners(l) {
+      const W = this.world(l);
+      const w = l.size[0] * W.s[0];
+      const h = l.size[1] * W.s[1];
+      const a = l.alignment;
+      let x0 = -w / 2; let y0 = -h / 2;
+      if (a.includes('left')) x0 = 0; else if (a.includes('right')) x0 = -w;
+      if (a.includes('top')) y0 = -h; else if (a.includes('bottom')) y0 = 0;
+      const rz = -W.a;
+      const cs = Math.cos(rz); const sn = Math.sin(rz);
+      const pts = [[x0, y0], [x0 + w, y0], [x0, y0 + h], [x0 + w, y0 + h]]; // bl, br, tl, tr (y up)
+      const [ox, oy] = this.parallaxOffset(l);
+      return pts.map(([px, py]) => [W.o[0] + ox + px * cs - py * sn, W.o[1] + oy + px * sn + py * cs]);
+    }
+
+    // Camera parallax: layers move against the cursor proportionally to their parallax depth.
+    parallaxOffset(l) {
+      if (!this.parallax || !l.parallaxDepth) return [0, 0];
+      const k = this.parallax.amount * Math.min(this.sceneW, this.sceneH) * 0.1;
+      return [-this.parallax.cur[0] * l.parallaxDepth[0] * k, this.parallax.cur[1] * l.parallaxDepth[1] * k];
+    }
+
+    quad(pos, uv) {
+      const gl = this.gl;
+      const d = new Float32Array(20);
+      for (let i = 0; i < 4; i++) { d[i * 5] = pos[i][0]; d[i * 5 + 1] = pos[i][1]; d[i * 5 + 2] = 0; d[i * 5 + 3] = uv[i][0]; d[i * 5 + 4] = uv[i][1]; }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, d);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    // Full-target quad where v=0 lands on row 0 (keeps the "row 0 = top" convention in FBOs).
+    fullQuad(u0 = 0, v0 = 0, u1 = 1, v1 = 1) {
+      this.quad([[-1, -1], [1, -1], [-1, 1], [1, 1]], [[u0, v0], [u1, v0], [u0, v1], [u1, v1]]);
+    }
+
+    target(f) {
+      const gl = this.gl;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f ? f.fb : null);
+      gl.viewport(0, 0, f ? f.w : this.canvas.width, f ? f.h : this.canvas.height);
+    }
+
+    drawBasic(texture, color, format = 0) {
+      const gl = this.gl;
+      gl.useProgram(this.basic);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniform1i(this.basicLoc.t, 0);
+      gl.uniform4fv(this.basicLoc.c, color || [1, 1, 1, 1]);
+      gl.uniform1i(this.basicLoc.f, format | 0);
+    }
+
+    frameRect(tex, time, anim) {
+      if (!tex || !tex.frames) return [0, 0, (tex && tex.uvW) || 1, (tex && tex.uvH) || 1];
+      let f = tex.frames[0];
+      if (anim && anim.frame != null && !anim.playing) {
+        f = tex.frames[Math.min(tex.frames.length - 1, anim.frame)] || f;
+      } else {
+        const rate = anim ? anim.rate : 1;
+        let t = tex.duration > 0 ? ((time * rate) % tex.duration + tex.duration) % tex.duration : 0;
+        for (const fr of tex.frames) { if (t < fr.time) { f = fr; break; } t -= fr.time; }
+      }
+      return [f.x / tex.tw, f.y / tex.th, (f.x + f.w) / tex.tw, (f.y + f.h) / tex.th];
+    }
+
+    // ---------------------------------------------------------------- particles
+    initParticleGl() {
+      const gl = this.gl;
+      // Sprite particles, with WE's refraction path (normal-mapped distortion of what is behind).
+      this.pProg = this.compile('#version 300 es\nin vec3 a_Position; in vec2 a_TexCoord; in vec4 a_Color; in vec2 a_Tan;\nout vec2 v; out vec4 col; out vec2 scr; out vec2 tn;\nvoid main(){ v = a_TexCoord; col = a_Color; tn = a_Tan; scr = vec2(a_Position.x * 0.5 + 0.5, 0.5 - a_Position.y * 0.5); gl_Position = vec4(a_Position, 1.0); }', '#version 300 es\nprecision highp float;\nin vec2 v; in vec4 col; in vec2 scr; in vec2 tn;\nuniform sampler2D t; uniform sampler2D nrm; uniform sampler2D bg; uniform int f; uniform int nf; uniform int refr; uniform float over;\nout vec4 o;\nvoid main(){\n  vec4 s = texture(t, v);\n  if (f == 8) s = vec4(s.rrr, s.g); else if (f == 9) s = vec4(1.0, 1.0, 1.0, s.r);\n  vec4 c = vec4(s.rgb * col.rgb, s.a * col.a);\n  if (refr == 1) {\n    vec4 m = texture(nrm, v); float nx; float ny; float mask;\n    if (nf == 4 || nf == 6 || nf == 7) { nx = m.a * 2.0 - 0.965; ny = m.g * 2.0 - 1.0; mask = m.r; }\n    else if (nf == 8) { nx = m.g * 2.0 - 1.0; ny = m.r * 2.0 - 1.0; mask = 1.0; }\n    else { nx = m.r * 2.0 - 1.0; ny = m.g * 2.0 - 1.0; mask = m.a; }\n    vec2 off = vec2(tn.x * nx, -tn.y * ny) * mask * col.a;\n    c.rgb *= texture(bg, scr + off).rgb;\n  }\n  c.rgb *= over;\n  o = c;\n}');
+      gl.bindAttribLocation(this.pProg, 2, 'a_Color');
+      gl.bindAttribLocation(this.pProg, 3, 'a_Tan');
+      gl.linkProgram(this.pProg);
+      const u = (n) => gl.getUniformLocation(this.pProg, n);
+      this.pU = { t: u('t'), nrm: u('nrm'), bg: u('bg'), f: u('f'), nf: u('nf'), refr: u('refr'), over: u('over') };
+      this.pVao = gl.createVertexArray();
+      this.pVbo = gl.createBuffer();
+      gl.bindVertexArray(this.pVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pVbo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 44, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 44, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 44, 20);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 44, 36);
+      gl.bindVertexArray(this.vao);
+    }
+
+    drawParticles(l) {
+      const ps = l.ps;
+      if (!ps || !ps.particles.length) return;
+      if (l.customPass) { this.drawParticlesCustom(l); return; }
+      const gl = this.gl;
+      if (!this.pProg) this.initParticleGl();
+      const n = ps.particles.length;
+      if (!this.pData || this.pData.length < n * 6 * 11) this.pData = new Float32Array(Math.max(n, 256) * 6 * 11 * 2);
+      if (l.refract && this.sceneCopy) this.copyScene();
+      const d = this.pData;
+      const W = this.world(l);
+      const rz = -W.a;
+      const lcs = Math.cos(rz); const lsn = Math.sin(rz);
+      const [ox, oy] = this.parallaxOffset(l);
+      const trail = /trail|rope/.test(ps.renderer.name || '');
+      const trailLen = this.V.num(ps.renderer.length, 0.05);
+      const trailMax = this.V.num(ps.renderer.maxlength, 1000);
+      const tex = l.tex;
+      let o = 0;
+      const toScene = (p) => {
+        const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
+        return [W.o[0] + ox + lx * lcs - ly * lsn, W.o[1] + oy + lx * lsn + ly * lcs];
+      };
+      const colOf = (p) => [p.color[0] * l.color[0], p.color[1] * l.color[1], p.color[2] * l.color[2], Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha))];
+      const put = (x0, y0, u, v, col, half) => {
+        const [x, y] = this.toNdc(x0, y0);
+        d[o++] = x; d[o++] = y; d[o++] = 0; d[o++] = u; d[o++] = v;
+        d[o++] = col[0]; d[o++] = col[1]; d[o++] = col[2]; d[o++] = col[3];
+        d[o++] = (half * this.view.s) / this.view.w; d[o++] = (half * this.view.s) / this.view.h;
+      };
+      if (/rope/.test(ps.renderer.name || '') && n > 1) {
+        // WE rope: one continuous strip through the particles in spawn order (u across, v along).
+        const sc = Math.max(W.s[0], W.s[1]);
+        const uvs = this.V.num(ps.renderer.uvscale, 1) || 1;
+        for (let i = 0; i < n - 1; i++) {
+          const p0 = ps.particles[i]; const p1 = ps.particles[i + 1];
+          const [x0, y0] = toScene(p0); const [x1, y1] = toScene(p1);
+          const dx = x1 - x0; const dy = y1 - y0; const len = Math.hypot(dx, dy);
+          if (len < 1e-4) continue;
+          const h0 = p0.size * sc; const h1 = p1.size * sc; // WE rope geometry: centre ± size
+          const nx = -dy / len; const ny = dx / len;
+          const c0 = colOf(p0); const c1 = colOf(p1);
+          const v0 = (i * uvs) % 1; const v1 = v0 + uvs;
+          const q = [[x0 - nx * h0, y0 - ny * h0, 0, v0, c0, h0], [x0 + nx * h0, y0 + ny * h0, 1, v0, c0, h0],
+            [x1 - nx * h1, y1 - ny * h1, 0, v1, c1, h1], [x1 + nx * h1, y1 + ny * h1, 1, v1, c1, h1]];
+          for (const idx of [0, 1, 2, 2, 1, 3]) put(...q[idx]);
+        }
+      } else for (const p of ps.particles) {
+        // particle space -> scene space (object scale/rotation/origin)
+        const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
+        const cx = W.o[0] + ox + lx * lcs - ly * lsn;
+        const cy = W.o[1] + oy + lx * lsn + ly * lcs;
+        const half = (p.size * Math.max(W.s[0], W.s[1])) / 2;
+        let ax; let ay; let bx; let by; // half-axes
+        if (trail) {
+          const sp = Math.hypot(p.vel[0], p.vel[1]) || 1;
+          const len = Math.min(trailMax, sp * trailLen * 10 + half) ;
+          const ux = p.vel[0] / sp; const uy = p.vel[1] / sp;
+          ax = ux * len; ay = uy * len; bx = -uy * half; by = ux * half;
+        } else {
+          const c = Math.cos(-p.rot); const sn = Math.sin(-p.rot);
+          ax = c * half; ay = sn * half; bx = -sn * half; by = c * half;
+        }
+        const pts = [[cx - ax - bx, cy - ay - by], [cx + ax - bx, cy + ay - by], [cx - ax + bx, cy - ay + by], [cx + ax + bx, cy + ay + by]];
+        let uv = [0, 0, tex.uvW || 1, tex.uvH || 1];
+        if (tex.frames && tex.frames.length > 1) {
+          const fi = Math.min(tex.frames.length - 1, Math.floor((p.age / p.life) * tex.frames.length * (this.V.num(ps.def.sequencemultiplier, 1) || 1)) % tex.frames.length);
+          const fr = tex.frames[fi];
+          uv = [fr.x / tex.tw, fr.y / tex.th, (fr.x + fr.w) / tex.tw, (fr.y + fr.h) / tex.th];
+        }
+        const uvs = [[uv[0], uv[3]], [uv[2], uv[3]], [uv[0], uv[1]], [uv[2], uv[1]]];
+        const col = [p.color[0] * l.color[0], p.color[1] * l.color[1], p.color[2] * l.color[2], Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha))];
+        for (const idx of [0, 1, 2, 2, 1, 3]) {
+          const [x, y] = this.toNdc(pts[idx][0], pts[idx][1]);
+          d[o++] = x; d[o++] = y; d[o++] = 0; d[o++] = uvs[idx][0]; d[o++] = uvs[idx][1];
+          d[o++] = col[0]; d[o++] = col[1]; d[o++] = col[2]; d[o++] = col[3];
+          d[o++] = (half * this.view.s) / this.view.w; d[o++] = (half * this.view.s) / this.view.h;
+        }
+      }
+      gl.bindVertexArray(this.pVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, d.subarray(0, o), gl.DYNAMIC_DRAW);
+      gl.useProgram(this.pProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+      gl.uniform1i(this.pU.t, 0);
+      gl.uniform1i(this.pU.f, tex.format | 0);
+      const refr = !!(l.refract && this.sceneCopy);
+      gl.uniform1i(this.pU.refr, refr ? 1 : 0);
+      gl.uniform1f(this.pU.over, l.overbright || 1);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, refr ? l.refract.tex : this.white); gl.uniform1i(this.pU.nrm, 1);
+      gl.uniform1i(this.pU.nf, refr ? (l.refract.format | 0) : 0);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, refr ? this.sceneCopy.tex : this.white); gl.uniform1i(this.pU.bg, 2);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.enable(gl.BLEND);
+      if (l.blending === 'additive') gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLES, 0, o / 11);
+      gl.bindVertexArray(this.vao);
+    }
+
+    /** Particles drawn with the wallpaper's own particle shader (WE vertex layout, CPU-expanded quads). */
+    drawParticlesCustom(l) {
+      const ps = l.ps;
+      const gl = this.gl;
+      const pass = l.customPass;
+      const prog = pass.program;
+      const n = ps.particles.length;
+      const F = 17;
+      if (!prog.__pAttr) {
+        const a = (nm) => gl.getAttribLocation(prog, nm);
+        prog.__pAttr = [['a_Position', 3, 0], ['a_TexCoordVec4', 4, 3], ['a_TexCoordC2', 2, 7], ['a_Color', 4, 9], ['a_TexCoordVec4C1', 4, 13]]
+          .map(([nm, size, off]) => ({ loc: a(nm), size, off })).filter((x) => x.loc >= 0);
+        prog.__pu = [];
+        const nU = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+        for (let i = 0; i < nU; i++) {
+          const info = gl.getActiveUniform(prog, i);
+          prog.__pu.push({ info, name: info.name.replace(/\[0\]$/, ''), loc: gl.getUniformLocation(prog, info.name) });
+        }
+      }
+      if (!this.cpData || this.cpData.length < n * 6 * F) this.cpData = new Float32Array(Math.max(n, 256) * 6 * F * 2);
+      if (!this.cpVbo) { this.cpVbo = gl.createBuffer(); this.cpVao = gl.createVertexArray(); }
+      const d = this.cpData;
+      const W = this.world(l);
+      const rz = -W.a;
+      const lcs = Math.cos(rz); const lsn = Math.sin(rz);
+      const [ox, oy] = this.parallaxOffset(l);
+      const sc = Math.max(W.s[0], W.s[1]);
+      const oz = Number(l.origin && l.origin[2]) || 0;
+      const UV = [[0, 0], [1, 0], [0, 1], [1, 1]];
+      const v = this.view;
+      let o = 0;
+      for (const p of ps.particles) {
+        const lx = p.pos[0] * W.s[0]; const ly = p.pos[1] * W.s[1];
+        const cx = W.o[0] + ox + lx * lcs - ly * lsn;
+        const cy = W.o[1] + oy + lx * lsn + ly * lcs;
+        const cz = oz + (p.pos[2] || 0);
+        // Depth: points behind the camera vanish, far ones shrink toward the centre.
+        const depth = this.camDist - cz;
+        if (depth < 1) continue;
+        const k = cz ? this.camDist / depth : 1;
+        const px = cz ? v.cx + (cx - v.cx) * k : cx;
+        const py = cz ? v.cy + (cy - v.cy) * k : cy;
+        const size = p.size * sc * k;
+        const a = Math.max(0, Math.min(1, (p.alphaNow ?? p.alpha) * l.alpha));
+        const life = p.life > 0 ? p.age / p.life : 0;
+        const rot = typeof p.rot === 'number' ? p.rot : 0;
+        for (const idx of [0, 1, 2, 2, 1, 3]) {
+          d[o++] = px; d[o++] = py; d[o++] = cz;
+          d[o++] = UV[idx][0]; d[o++] = UV[idx][1]; d[o++] = rot; d[o++] = size;
+          d[o++] = 0; d[o++] = 0;
+          d[o++] = p.color[0]; d[o++] = p.color[1]; d[o++] = p.color[2]; d[o++] = a;
+          d[o++] = p.vel[0]; d[o++] = p.vel[1]; d[o++] = p.vel[2] || 0; d[o++] = life;
+        }
+      }
+      gl.useProgram(prog);
+      gl.bindVertexArray(this.cpVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.cpVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, d.subarray(0, o), gl.DYNAMIC_DRAW);
+      for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i);
+      for (const at of prog.__pAttr) { gl.enableVertexAttribArray(at.loc); gl.vertexAttribPointer(at.loc, at.size, gl.FLOAT, false, F * 4, at.off * 4); }
+      // Scene units -> NDC (column-vector convention of the compat layer: mul(v, M) = M * v).
+      const ax = (2 * v.s) / v.w; const ay = (2 * v.s) / v.h;
+      const mvp = [ax, 0, 0, 0, 0, ay, 0, 0, 0, 0, 0, 0, -v.cx * ax, -v.cy * ay, 0, 1];
+      const tex = l.tex;
+      const texFor = (slot) => {
+        const t = slot === 0 ? tex : pass.textures[slot];
+        if (typeof t === 'string') return /^_rt_fullframebuffer/i.test(t) && this.sceneCopy ? this.sceneCopy : null;
+        return t || null;
+      };
+      if (pass.textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t)) && this.sceneCopy) this.copyScene();
+      const time = this.lastTime || 0;
+      const eye4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      for (const { info, name, loc } of prog.__pu) {
+        let val;
+        const m = /^g_Texture(\d)(Resolution)?$/.exec(name);
+        if (m && !m[2]) {
+          const slot = Number(m[1]);
+          const t = texFor(slot);
+          gl.activeTexture(gl.TEXTURE0 + slot);
+          gl.bindTexture(gl.TEXTURE_2D, t ? t.tex : this.white);
+          gl.uniform1i(loc, slot);
+          continue;
+        }
+        if (m) { const t = texFor(Number(m[1])) || tex; val = [t.tw || t.w || 1, t.th || t.h || 1, t.iw || t.w || 1, t.ih || t.h || 1]; }
+        else if (/ModelViewProjectionMatrix$/.test(name)) val = mvp;
+        else if (/Matrix/.test(name)) val = info.type === gl.FLOAT_MAT3 ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : eye4;
+        else if (name === 'g_OrientationRight' || name === 'g_ViewRight') val = [1, 0, 0];
+        else if (name === 'g_OrientationUp' || name === 'g_ViewUp') val = [0, 1, 0];
+        else if (name === 'g_OrientationForward') val = [0, 0, 1];
+        else if (name === 'g_EyePosition') val = [v.cx, v.cy, 1000];
+        else if (name === 'g_RenderVar0') val = [this.V.num(ps.renderer.length, 0.05), this.V.num(ps.renderer.maxlength, 1000), this.V.num(ps.renderer.minlength, 0), 0];
+        else if (name === 'g_RenderVar1') val = [1, 1, 1, (tex.th || tex.h || 1) / (tex.tw || tex.w || 1)];
+        else if (name === 'g_Time') val = [time];
+        else if (/^g_AudioSpectrum(16|32|64)(Left|Right)$/.test(name)) { const mm = /(\d+)(Left|Right)/.exec(name); val = this.audio[mm[1]][mm[2] === 'Left' ? 0 : 1]; }
+        else if (pass.values[name]) val = pass.values[name];
+        else if (name.endsWith('_vs') && pass.values[name.slice(0, -3)]) val = pass.values[name.slice(0, -3)];
+        else if (name === 'g_Color4') val = [1, 1, 1, 1];
+        else if (name === 'g_Color') val = [1, 1, 1];
+        else if (name === 'g_Alpha' || name === 'g_Brightness' || name === 'g_Overbright') val = [1];
+        else continue;
+        this.setUniform(loc, info, val);
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.enable(gl.BLEND);
+      if (l.blending === 'additive') gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLES, 0, o / F);
+      gl.bindVertexArray(this.vao);
+    }
+
+    render(now) {
+      const gl = this.gl;
+      if (!gl || gl.isContextLost() || !this.loaded) return;
+      this.resize();
+      const time = (now - this.start) / 1000;
+      const dt = Math.min(0.1, Math.max(0, time - (this.lastTime ?? time)));
+      this.lastTime = time;
+      // Scripts (SceneScript) and particles advance before drawing.
+      if (this.scripts && this.scripts.scripts.length) this.scripts.update(time, dt, this.audioBands);
+      for (const l of this.layers) if (l.ps && !this.paused) l.ps.step(dt);
+      if (this.parallax) {
+        const p = this.pointer || [0.5, 0.5];
+        const k = Math.min(1, dt / Math.max(0.016, this.parallax.delay));
+        this.parallax.cur[0] += ((p[0] - 0.5) * this.parallax.mouse - this.parallax.cur[0]) * k;
+        this.parallax.cur[1] += ((p[1] - 0.5) * this.parallax.mouse - this.parallax.cur[1]) * k;
+      }
+      for (const v of this.videos) {
+        gl.bindTexture(gl.TEXTURE_2D, v.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v.video);
+      }
+      gl.bindVertexArray(this.vao);
+      this.target(this.sceneFbo);
+      gl.disable(gl.BLEND);
+      gl.clearColor(this.clear[0], this.clear[1], this.clear[2], 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      // Layers used as a source by other layers' effects (_rt_imageLayerComposite_<id>) get their
+      // effect chain computed first, so the reference is this frame's final image.
+      this.frameNo = (this.frameNo || 0) + 1;
+      this.applyAnimations(time);
+      for (const l of this.layers) {
+        if (l.keepComposite && l.effects.length && !l.destroyed) {
+          try { this.drawLayer(l, time, true); } catch (err) { warn('composição', l.name, err.message); }
+        }
+      }
+      this.target(this.sceneFbo);
+
+      for (const l of this.layers) {
+        if (l.destroyed || l.kind === 'dummy' || !this.shown(l)) continue;
+        if (window.__luminaSkip && window.__luminaSkip(l)) continue; // test hook
+        try {
+          if (l.kind === 'particle') this.drawParticles(l);
+          else this.drawLayer(l, time);
+        } catch (err) { warn('camada', l.name, err.message); l.visible = false; }
+      }
+
+      // Present: scene FBO (row 0 = bottom, GL style) to the canvas.
+      gl.disable(gl.BLEND);
+      this.target(null);
+      this.drawBasic(this.sceneFbo.tex);
+      this.quad([[-1, -1], [1, -1], [-1, 1], [1, 1]], [[0, 0], [1, 0], [0, 1], [1, 1]]);
+      this.dirty = false;
+    }
+
+    copyScene() {
+      // Flip the scene FBO into sceneCopy so it follows the texture convention (row 0 = top).
+      const gl = this.gl;
+      gl.disable(gl.BLEND);
+      this.target(this.sceneCopy);
+      this.drawBasic(this.sceneFbo.tex);
+      this.fullQuad(0, 1, 1, 0);
+      this.target(this.sceneFbo);
+    }
+
+    drawLayer(l, time, prepareOnly = false) {
+      const gl = this.gl;
+      this.currentLayer = l;
+      if (l.kind === 'text') {
+        window.WeSceneExtras.renderText(this, l);
+        gl.bindVertexArray(this.vao);
+        this.target(this.sceneFbo);
+      }
+      if (!l.tex) return;
+      const corners = this.corners(l).map(([x, y]) => this.toNdc(x, y));
+      const color = [l.color[0] * l.brightness, l.color[1] * l.brightness, l.color[2] * l.brightness, l.alpha];
+      let srcTex = l.tex;
+      let uv = this.frameRect(l.tex, time, l.anim);
+
+      if (l.kind === 'fullscreenlayer' || l.kind === 'projectlayer' || l.kind === 'composelayer') {
+        this.copyScene();
+        srcTex = this.sceneCopy;
+        // Region of the screen covered by this layer, in sceneCopy UVs (v=0 top).
+        const xs = corners.map((c) => (c[0] + 1) / 2);
+        const ys = corners.map((c) => (1 - c[1]) / 2);
+        uv = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      }
+
+      const effects = l.effects.filter((e) => this.V.bool(e.visible, true) !== false);
+      let outTex = srcTex.tex;
+      let outFormat = srcTex.format | 0;
+      let tinted = false;
+      const reuse = !prepareOnly && l.keepComposite && l.composite && l.compositeFrame === this.frameNo;
+      if (reuse) tinted = true;
+      if (reuse) {
+        outTex = l.composite.tex;
+        outFormat = 0;
+        uv = [0, 0, 1, 1];
+      } else if (effects.length || l.basePass) {
+        // Effect resolution = the layer's texture resolution, like WE (kernel sizes, blur radii and
+        // pixel-based effects depend on it); compose layers use their on-screen size. Max 4096.
+        const Wl = this.world(l);
+        const sw = Math.abs(l.size[0] * Wl.s[0]) * this.view.s;
+        const sh = Math.abs(l.size[1] * Wl.s[1]) * this.view.s;
+        // Solid layers (1x1 white texture) and other generated layers use their own size.
+        const generated = srcTex === this.whiteTex || srcTex === this.blackTex || (l.tex.iw || l.tex.w) <= 2;
+        const texW = srcTex === this.sceneCopy ? sw : generated ? Math.abs(l.size[0] * l.scale[0]) : (l.tex.iw || l.tex.w);
+        const texH = srcTex === this.sceneCopy ? sh : generated ? Math.abs(l.size[1] * l.scale[1]) : (l.tex.ih || l.tex.h);
+        const w = Math.min(4096, Math.max(8, Math.round(texW)));
+        const h = Math.min(4096, Math.max(8, Math.round(texH)));
+        // Layers are drawn one at a time, so they share pooled work buffers.
+        this.borrowed = [];
+        const fa = this.acquire(w, h);
+        const fb = this.acquire(w, h);
+        gl.disable(gl.BLEND);
+        this.target(fa);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        // Like WE, colour and opacity belong to the base pass: effects see the tinted layer
+        // (a black solid layer with a generator effect must not end up black).
+        let cur = fa;
+        let other = fb;
+        if (l.basePass) {
+          const res = this.runPass({ fbos: {}, name: 'material' }, l.basePass, fa, fb, time, w, h);
+          if (res === fb) { cur = fb; other = fa; }
+        } else {
+          this.drawBasic(srcTex.tex, color, srcTex.format);
+          tinted = true;
+          this.fullQuad(uv[0], uv[1], uv[2], uv[3]);
+        }
+        for (const e of effects) {
+          for (const p of e.passes) {
+            const res = this.runPass(e, p, cur, other, time, w, h);
+            if (res === other) { other = cur; cur = res; }
+          }
+        }
+        outTex = cur.tex;
+        outFormat = 0;
+        uv = [0, 0, 1, 1];
+        if (l.keepComposite) {
+          // Persist the result: other layers sample it this frame, and this layer reuses it.
+          if (!l.composite || l.composite.w !== w || l.composite.h !== h) { this.freeFbo(l.composite); l.composite = this.fbo(w, h); }
+          gl.disable(gl.BLEND);
+          this.target(l.composite);
+          this.drawBasic(cur.tex);
+          this.fullQuad();
+          l.compositeFrame = this.frameNo;
+          outTex = l.composite.tex;
+        }
+        this.target(this.sceneFbo);
+      }
+      if (prepareOnly) {
+        if (this.borrowed) { for (const b of this.borrowed) this.release(b); this.borrowed = null; }
+        for (const e of l.effects) for (const spec of Object.values(e.fbos)) spec.f = null;
+        return;
+      }
+
+      // Draw into the scene. Corners: bl, br, tl, tr; v=0 is the top of the image.
+      const quadUv = [[uv[0], uv[3]], [uv[2], uv[3]], [uv[0], uv[1]], [uv[2], uv[1]]];
+      if (l.blendProgram && this.sceneCopy) {
+        // Layer blend mode: composite against a copy of what is already on screen.
+        this.copyScene();
+        const bp = l.blendProgram;
+        gl.disable(gl.BLEND);
+        gl.useProgram(bp.program);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, outTex);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.sceneCopy.tex);
+        gl.uniform1i(bp.t0, 0); gl.uniform1i(bp.t1, 1);
+        gl.uniform4fv(bp.color, tinted ? [1, 1, 1, 1] : color);
+        this.quad(corners, quadUv);
+        gl.activeTexture(gl.TEXTURE0);
+      } else {
+        if (l.blending === 'additive') { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); }
+        else { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); }
+        this.drawBasic(outTex, tinted ? [1, 1, 1, 1] : color, outFormat);
+        this.quad(corners, quadUv);
+      }
+      if (this.borrowed) { for (const b of this.borrowed) this.release(b); this.borrowed = null; }
+      for (const e of l.effects) for (const spec of Object.values(e.fbos)) spec.f = null;
+    }
+
+    acquire(w, h) {
+      const key = w + 'x' + h;
+      const list = this.pool.get(key);
+      const f = list && list.length ? list.pop() : this.fbo(w, h);
+      if (this.borrowed) this.borrowed.push(f);
+      return f;
+    }
+
+    release(f) {
+      const key = f.w + 'x' + f.h;
+      if (!this.pool.has(key)) this.pool.set(key, []);
+      this.pool.get(key).push(f);
+    }
+
+    clearPool() {
+      for (const list of this.pool.values()) for (const f of list) this.freeFbo(f);
+      this.pool.clear();
+    }
+
+    namedFbo(e, name, w, h) {
+      const spec = e.fbos[name];
+      if (!spec) return null;
+      const fw = Math.max(1, Math.round(w / spec.scale));
+      const fh = Math.max(1, Math.round(h / spec.scale));
+      if (!spec.f || spec.f.w !== fw || spec.f.h !== fh) spec.f = this.acquire(fw, fh);
+      return spec.f;
+    }
+
+    runPass(e, p, cur, other, time, w, h) {
+      const gl = this.gl;
+      if (p.copy) {
+        const src = isPrev(p.source) ? cur : this.namedFbo(e, p.source, w, h);
+        const dst = this.namedFbo(e, p.target, w, h);
+        if (src && dst) { gl.disable(gl.BLEND); this.target(dst); this.drawBasic(src.tex); this.fullQuad(); }
+        return cur;
+      }
+      const prog = p.program;
+      const out = p.target ? this.namedFbo(e, p.target, w, h) || other : other;
+      if (this.sceneCopy && p.textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.copyScene();
+      gl.disable(gl.BLEND);
+      this.target(out);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(prog);
+
+      // Bind textures.
+      const resolved = [];
+      for (let slot = 0; slot < 8; slot++) {
+        const t = p.textures[slot];
+        let tx = null;
+        if (isPrev(t) || (slot === 0 && !t)) tx = cur;
+        else if (typeof t === 'string') {
+          const comp = /^_rt_imageLayerComposite_(\d+)_/i.exec(t);
+          if (comp) {
+            // Another layer's image used as a source (blend, masks...); our own id means previous.
+            const ref = this.layers.find((x) => String(x.objId) === comp[1]);
+            tx = !ref || ref === this.currentLayer ? cur : (ref.composite || ref.tex || this.blackTex);
+          } else if (/^_rt_fullframebuffer/i.test(t) && this.sceneCopy) tx = this.sceneCopy;
+          else tx = this.namedFbo(e, t, w, h) || this.blackTex;
+        } else if (t) tx = t;
+        if (!tx) continue;
+        resolved[slot] = tx;
+        gl.activeTexture(gl.TEXTURE0 + slot);
+        gl.bindTexture(gl.TEXTURE_2D, tx.tex);
+      }
+
+      // Uniforms. The active-uniform table is read once per program and cached (querying it every
+      // frame was a large share of the CPU cost of animated scenes).
+      if (!prog.__uniforms) {
+        const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+        prog.__uniforms = [];
+        for (let i = 0; i < n; i++) {
+          const info = gl.getActiveUniform(prog, i);
+          prog.__uniforms.push({ info, name: info.name.replace(/\[0\]$/, ''), loc: gl.getUniformLocation(prog, info.name) });
+        }
+      }
+      const eye = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      const d = new Date();
+      const ptr = this.pointer || [0.5, 0.5];
+      for (const { info, name, loc } of prog.__uniforms) {
+        let v;
+        const m = /^g_Texture(\d)(Resolution|MipMapInfo|Rotation|Translation)?$/.exec(name);
+        if (m && !m[2]) { gl.uniform1i(loc, Number(m[1])); continue; }
+        if (m && m[2] === 'Resolution') { const t = resolved[Number(m[1])] || cur; v = [t.tw || t.w, t.th || t.h, t.iw || t.w, t.ih || t.h]; }
+        else if (m && m[2] === 'Rotation') v = [1, 0, 0, 1];
+        else if (m && m[2] === 'Translation') v = [0, 0];
+        else if (m && m[2] === 'MipMapInfo') v = [0];
+        else if (name === 'g_Time') v = [time];
+        else if (name === 'g_Daytime') v = [(d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400];
+        else if (name === 'g_TexelSize') v = [1 / out.w, 1 / out.h];
+        else if (name === 'g_TexelSizeHalf') v = [0.5 / out.w, 0.5 / out.h];
+        else if (name === 'g_Screen') v = [this.canvas.width, this.canvas.height, this.canvas.width / this.canvas.height];
+        else if (/^g_PointerPosition/.test(name)) { v = ptr; this.usesPointer = true; }
+        else if (/^g_ParallaxPosition/.test(name)) { v = this.parallax ? [0.5 + this.parallax.cur[0], 0.5 + this.parallax.cur[1]] : ptr; this.usesPointer = true; }
+        else if (/ModelViewProjectionMatrix$/.test(name) && info.type === gl.FLOAT_MAT4 && !prog.__ndc) v = [2 / out.w, 0, 0, 0, 0, 2 / out.h, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        else if (/Matrix/.test(name)) v = info.type === gl.FLOAT_MAT3 ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : eye;
+        else if (name === 'g_TextureReductionScale') v = [1];
+        else if (/^g_AudioSpectrum(16|32|64)(Left|Right)$/.test(name)) { const mm = /(\d+)(Left|Right)/.exec(name); v = this.audio[mm[1]][mm[2] === 'Left' ? 0 : 1]; }
+        else if (name === 'g_Color4') v = [1, 1, 1, 1];
+        else if (name === 'g_Alpha') v = [1];
+        else if (name === 'g_Color') v = [1, 1, 1];
+        else if (name === 'g_Brightness') v = [1];
+        else if (p.values[name]) v = p.values[name];
+        else if (name.endsWith('_vs') && p.values[name.slice(0, -3)]) v = p.values[name.slice(0, -3)];
+        else continue;
+        this.setUniform(loc, info, v);
+      }
+      // WE effect geometry: a quad in pixel units (centred), projected by g_ModelViewProjectionMatrix.
+      // Vertex effects (skew, perspective, shake...) displace these pixel positions.
+      const hw = prog.__ndc ? 1 : out.w / 2; const hh = prog.__ndc ? 1 : out.h / 2;
+      this.quad([[-hw, -hh], [hw, -hh], [-hw, hh], [hw, hh]], [[0, 0], [1, 0], [0, 1], [1, 1]]);
+      if (window.__luminaPassDebug) {
+        const px = new Uint8Array(4);
+        gl.readPixels(Math.floor(out.w / 2), Math.floor(out.h / 2), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        console.log('[pass]', e.name, p.target || '(ping-pong)', `${out.w}x${out.h}`, 'center rgba', [...px].join(','), 'tex', p.textures.map((x) => (typeof x === 'string' ? x : x ? 'tex' : '-')).join('|'));
+      }
+      return out;
+    }
+
+    setUniform(loc, info, v) {
+      const gl = this.gl;
+      const t = info.type;
+      if (info.size > 1 && t === gl.FLOAT) { gl.uniform1fv(loc, v.length >= info.size ? v.slice(0, info.size) : new Float32Array(info.size)); return; }
+      switch (t) {
+        case gl.FLOAT: gl.uniform1f(loc, v[0] ?? 0); break;
+        case gl.FLOAT_VEC2: gl.uniform2f(loc, v[0] ?? 0, v[1] ?? 0); break;
+        case gl.FLOAT_VEC3: gl.uniform3f(loc, v[0] ?? 0, v[1] ?? 0, v[2] ?? 0); break;
+        case gl.FLOAT_VEC4: gl.uniform4f(loc, v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0); break;
+        case gl.INT: case gl.BOOL: case gl.SAMPLER_2D: gl.uniform1i(loc, v[0] | 0); break;
+        case gl.UNSIGNED_INT: gl.uniform1ui(loc, Math.max(0, v[0] | 0)); break;
+        case gl.FLOAT_MAT3: gl.uniformMatrix3fv(loc, false, v.length >= 9 ? v.slice(0, 9) : [1, 0, 0, 0, 1, 0, 0, 0, 1]); break;
+        case gl.FLOAT_MAT4: gl.uniformMatrix4fv(loc, false, v.length >= 16 ? v.slice(0, 16) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]); break;
+        default: break;
+      }
+    }
+
+    // ---------------------------------------------------------------- playback
+    get isAnimated() {
+      return this.animated || this.layers.some((l) => l.effects.length > 0);
+    }
+
+    run() {
+      const loop = (now) => {
+        this.raf = 0;
+        if (this.paused || this.destroyed) return;
+        const interval = this.fps > 0 ? 1000 / this.fps : 0;
+        if (!interval || now - this.last >= interval - 2) {
+          this.last = now;
+          const t0 = performance.now();
+          try { this.render(now); } catch (err) { warn('render', err.stack); }
+          this.adapt(performance.now() - t0, interval || 16.7);
+        }
+        if (this.isAnimated) this.raf = requestAnimationFrame(loop);
+      };
+      if (!this.raf) this.raf = requestAnimationFrame(loop);
+    }
+
+    play() {
+      try { this.render(performance.now()); } catch (err) { warn('render', err.stack); }
+      this.run();
+      this.applySound();
+    }
+
+    setPaused(p) {
+      this.paused = p;
+      if (p) { cancelAnimationFrame(this.raf); this.raf = 0; for (const v of this.videos) v.video.pause(); }
+      else { for (const v of this.videos) v.video.play().catch(() => {}); this.run(); }
+      this.applySound();
+    }
+
+    setFps(f) { this.fps = f; }
+
+    setAudio(volume, muted) { this.volume = volume; this.muted = muted; this.applySound(); }
+
+    applySound() {
+      for (const s of this.sounds) {
+        s.el.volume = Math.max(0, Math.min(1, s.vol * this.volume));
+        s.el.muted = this.muted;
+        if (this.paused || this.destroyed) s.el.pause();
+        else s.el.play().catch(() => {});
+      }
+    }
+
+    setPointer(p) { this.pointer = p; }
+
+    // Adaptive resolution: CPU-side frame cost is a good proxy for GPU back-pressure in WebGL
+    // (calls block when the GPU queue is full). Only enabled when the user allows it.
+    adapt(ms, budget) {
+      if (this.opts.adaptive === false) return;
+      this.costAvg = this.costAvg == null ? ms : this.costAvg * 0.9 + ms * 0.1;
+      this.adaptFrames = (this.adaptFrames || 0) + 1;
+      if (this.adaptFrames < 45) return;
+      const cur = this.dynScale ?? 1;
+      let next = cur;
+      if (this.costAvg > budget * 0.65 && cur > 0.5) next = Math.max(0.5, cur * 0.85);
+      else if (this.costAvg < budget * 0.25 && cur < 1) next = Math.min(1, cur / 0.9);
+      if (next !== cur) { this.dynScale = next; this.adaptFrames = 0; }
+    }
+
+    setQuality(renderScale, adaptive) {
+      this.opts.renderScale = renderScale;
+      this.opts.adaptive = adaptive;
+      this.render(performance.now());
+    }
+
+    get needsPointer() { return !!(this.wantsPointer || this.usesPointer); }
+
+    feedAudio(bands) {
+      this.audioBands = bands;
+      for (const n of [16, 32, 64]) {
+        const src = bands(n);
+        this.audio[n][0].set(src[0]);
+        this.audio[n][1].set(src[1]);
+      }
+    }
+
+    onResize() { if (!this.isAnimated || this.paused) this.render(performance.now()); }
+
+    destroy() {
+      this.destroyed = true;
+      cancelAnimationFrame(this.raf);
+      if (this.scripts) this.scripts.destroy();
+      for (const s of this.sounds) { s.el.pause(); s.el.src = ''; }
+      for (const v of this.videos) { v.video.pause(); URL.revokeObjectURL(v.video.src); }
+      const lose = this.gl && this.gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+    }
+  }
+
+  window.WeScene = WeScene;
+})();

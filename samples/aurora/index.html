@@ -1,0 +1,72 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Aurora Boreal</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#020611}canvas{display:block;width:100vw;height:100vh}</style>
+</head><body><canvas id="c"></canvas>
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+let W, H, dpr, stars = [], land, sprites = [];
+const ribbons = [
+  { hue: [120, 255, 170], base: 0.34, amp: 0.07, f: [1.3, 2.7, 5.1], s: [0.13, -0.21, 0.37], h: 0.32, a: 0.55 },
+  { hue: [70, 220, 255], base: 0.27, amp: 0.05, f: [0.9, 3.3, 4.2], s: [-0.09, 0.17, -0.29], h: 0.26, a: 0.35 },
+  { hue: [190, 110, 255], base: 0.22, amp: 0.06, f: [1.7, 2.1, 6.3], s: [0.11, 0.25, -0.19], h: 0.2, a: 0.28 },
+];
+function sprite([r, g, b]) {
+  const s = document.createElement('canvas'); s.width = 1; s.height = 256;
+  const x = s.getContext('2d'), gr = x.createLinearGradient(0, 0, 0, 256);
+  gr.addColorStop(0, `rgba(${r},${g},${b},0)`);
+  gr.addColorStop(0.55, `rgba(${r},${g},${b},0.35)`);
+  gr.addColorStop(0.92, `rgba(${Math.min(255, r + 80)},${g},${b},0.9)`);
+  gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
+  x.fillStyle = gr; x.fillRect(0, 0, 1, 256); return s;
+}
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = c.width = innerWidth * dpr; H = c.height = innerHeight * dpr;
+  stars = Array.from({ length: Math.round(W * H / 9000) }, () => ({ x: Math.random() * W, y: Math.random() * H * 0.75, r: Math.random() * 1.2 * dpr + 0.2, p: Math.random() * 6.28 }));
+  sprites = ribbons.map(r => sprite(r.hue));
+  land = document.createElement('canvas'); land.width = W; land.height = H;
+  const l = land.getContext('2d');
+  [[0.78, '#06101c', 0.08], [0.84, '#040a13', 0.06], [0.9, '#02060b', 0.04]].forEach(([y, col, amp], k) => {
+    l.fillStyle = col; l.beginPath(); l.moveTo(0, H);
+    for (let x = 0; x <= W; x += 8) {
+      const v = Math.sin(x / W * 7 + k * 2) * 0.5 + Math.sin(x / W * 17 + k) * 0.3 + Math.sin(x / W * 41 + k * 5) * 0.12;
+      l.lineTo(x, H * y - v * H * amp);
+    }
+    l.lineTo(W, H); l.fill();
+  });
+  // a lake reflection band
+  const lake = l.createLinearGradient(0, H * 0.93, 0, H);
+  lake.addColorStop(0, '#0b2a2a'); lake.addColorStop(1, '#010305');
+  l.fillStyle = lake; l.fillRect(0, H * 0.95, W, H * 0.05);
+}
+function frame(t) {
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#01030a'); sky.addColorStop(0.6, '#061428'); sky.addColorStop(1, '#0a2233');
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff';
+  for (const s of stars) { ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(t * 0.8 + s.p)); ctx.fillRect(s.x, s.y, s.r, s.r); }
+  ctx.globalCompositeOperation = 'lighter';
+  const step = 3 * dpr;
+  ribbons.forEach((r, i) => {
+    const sp = sprites[i];
+    for (let x = 0; x < W; x += step) {
+      const u = x / W;
+      const y = H * (r.base + r.amp * (Math.sin(u * r.f[0] * 6.28 + t * r.s[0] * 6.28) + 0.6 * Math.sin(u * r.f[1] * 6.28 + t * r.s[1] * 6.28) + 0.3 * Math.sin(u * r.f[2] * 6.28 + t * r.s[2] * 6.28)));
+      const h = H * r.h * (0.7 + 0.3 * Math.sin(u * 9 + t * 0.7 + i));
+      ctx.globalAlpha = r.a * (0.55 + 0.45 * Math.sin(u * 13 - t * 0.9 + i * 2)) * Math.min(1, u * 6, (1 - u) * 6);
+      ctx.drawImage(sp, x, y - h, step + 1, h);
+    }
+  });
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.drawImage(land, 0, 0);
+}
+let paused = false, raf = 0;
+function loop(now) { raf = 0; frame(now / 1000); if (!paused) raf = requestAnimationFrame(loop); }
+function start() { if (!raf) raf = requestAnimationFrame(loop); }
+addEventListener('message', (e) => {
+  if (e.data && e.data.lumina === 'state') { paused = !!e.data.paused; if (paused) { cancelAnimationFrame(raf); raf = 0; } else start(); }
+});
+addEventListener('resize', () => { resize(); if (paused) frame(performance.now() / 1000); });
+resize(); start();
+</script></body></html>

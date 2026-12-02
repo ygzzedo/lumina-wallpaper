@@ -1,0 +1,593 @@
+/* Wallpaper Engine scene extras: SceneScript runtime, text layers and particle systems.
+ * Used by scene.js. Everything here degrades gracefully: a script or particle system that fails
+ * is disabled on its own and logged, the rest of the scene keeps running.
+ */
+(function () {
+  'use strict';
+  const warn = (...a) => console.warn('[scene]', ...a);
+
+  // ================================================================ math types (SceneScript API)
+  function parts(v, n) {
+    if (v == null) return new Array(n).fill(0);
+    if (typeof v === 'number') return new Array(n).fill(v);
+    if (Array.isArray(v)) return Array.from({ length: n }, (_, i) => Number(v[i] ?? 0));
+    if (typeof v === 'string') { const a = v.trim().split(/[\s,]+/).map(Number); return Array.from({ length: n }, (_, i) => (Number.isFinite(a[i]) ? a[i] : 0)); }
+    if (typeof v === 'object') return ['x', 'y', 'z', 'w'].slice(0, n).map((k) => Number(v[k] ?? 0));
+    return new Array(n).fill(0);
+  }
+
+  function makeVec(n, name) {
+    const keys = ['x', 'y', 'z', 'w'].slice(0, n);
+    class V {
+      constructor(...args) {
+        const src = args.length === 1 ? parts(args[0], n) : args.length ? parts(args, n) : new Array(n).fill(0);
+        keys.forEach((k, i) => { this[k] = src[i]; });
+      }
+      op(o, f) { const b = typeof o === 'number' ? new Array(n).fill(o) : parts(o, n); return new V(keys.map((k, i) => f(this[k], b[i]))); }
+      add(o) { return this.op(o, (a, b) => a + b); }
+      subtract(o) { return this.op(o, (a, b) => a - b); }
+      multiply(o) { return this.op(o, (a, b) => a * b); }
+      divide(o) { return this.op(o, (a, b) => (b === 0 ? 0 : a / b)); }
+      length() { return Math.hypot(...keys.map((k) => this[k])); }
+      lengthSqr() { return keys.reduce((s, k) => s + this[k] * this[k], 0); }
+      normalize() { const l = this.length() || 1; return this.divide(l); }
+      dot(o) { const b = parts(o, n); return keys.reduce((s, k, i) => s + this[k] * b[i], 0); }
+      cross(o) { const b = parts(o, 3); return new V(this.y * b[2] - this.z * b[1], this.z * b[0] - this.x * b[2], this.x * b[1] - this.y * b[0]); }
+      mix(o, t) { const b = parts(o, n); return new V(keys.map((k, i) => this[k] + (b[i] - this[k]) * t)); }
+      negate() { return this.multiply(-1); }
+      abs() { return new V(keys.map((k) => Math.abs(this[k]))); }
+      round() { return new V(keys.map((k) => Math.round(this[k]))); }
+      floor() { return new V(keys.map((k) => Math.floor(this[k]))); }
+      ceil() { return new V(keys.map((k) => Math.ceil(this[k]))); }
+      copy() { return new V(keys.map((k) => this[k])); }
+      equals(o) { const b = parts(o, n); return keys.every((k, i) => this[k] === b[i]); }
+      distance(o) { return this.subtract(o).length(); }
+      toString() { return keys.map((k) => this[k]).join(' '); }
+      toArray() { return keys.map((k) => this[k]); }
+      static fromString(s) { return new V(s); }
+    }
+    Object.defineProperty(V, 'name', { value: name });
+    return V;
+  }
+  const Vec2 = makeVec(2, 'Vec2');
+  const Vec3 = makeVec(3, 'Vec3');
+  const Vec4 = makeVec(4, 'Vec4');
+
+  const WEMath = {
+    PI: Math.PI,
+    deg2rad: Math.PI / 180,
+    rad2deg: 180 / Math.PI,
+    mix: (a, b, t) => (typeof a === 'object' && a && a.mix ? a.mix(b, t) : a + (b - a) * t),
+    lerp: (a, b, t) => a + (b - a) * t,
+    clamp: (v, lo, hi) => Math.min(hi, Math.max(lo, v)),
+    smoothStep: (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0 || 1))); return t * t * (3 - 2 * t); },
+    fract: (x) => x - Math.floor(x),
+    sign: Math.sign,
+  };
+  const WEColor = {
+    normalizeColor: (c) => new Vec3(c).divide(255),
+    expandColor: (c) => new Vec3(c).multiply(255),
+    rgb2hsv(c) {
+      const [r, g, b] = parts(c, 3);
+      const max = Math.max(r, g, b); const min = Math.min(r, g, b); const d = max - min;
+      let h = 0;
+      if (d) h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      return new Vec3(((h * 60 + 360) % 360) / 360, max ? d / max : 0, max);
+    },
+    hsv2rgb(c) {
+      const [h, s, v] = parts(c, 3);
+      const f = (k) => { const kk = (k + h * 6) % 6; return v - v * s * Math.max(0, Math.min(kk, 4 - kk, 1)); };
+      return new Vec3(f(5), f(3), f(1));
+    },
+  };
+
+  function createScriptProperties(overrides) {
+    const values = {};
+    const b = {};
+    const adder = (def) => {
+      if (def && def.name) {
+        const o = overrides && overrides[def.name];
+        values[def.name] = o !== undefined ? (o && typeof o === 'object' && 'value' in o ? o.value : o) : def.value;
+      }
+      return b;
+    };
+    for (const m of ['addSlider', 'addCheckbox', 'addCombo', 'addText', 'addTextInput', 'addColor', 'addFile', 'addDirectory', 'addSceneTexture', 'addUserShortcut', 'addGroup']) b[m] = adder;
+    b.finish = () => values;
+    return b;
+  }
+
+  // ================================================================ SceneScript runtime
+  function transformModule(code) {
+    const exportsList = new Set();
+    code = String(code)
+      .replace(/^\s*import\s+\*\s+as\s+(\w+)\s+from\s+['"]([^'"]+)['"];?/gm, (m, n, mod) => `var ${n} = __modules[${JSON.stringify(mod)}] || {};`)
+      .replace(/^\s*import\s+\{([^}]*)\}\s+from\s+['"]([^'"]+)['"];?/gm, (m, names, mod) => `var {${names.replace(/\bas\b/g, ':')}} = __modules[${JSON.stringify(mod)}] || {};`)
+      .replace(/^\s*import\s+(\w+)\s+from\s+['"]([^'"]+)['"];?/gm, (m, n, mod) => `var ${n} = __modules[${JSON.stringify(mod)}] || {};`)
+      .replace(/\bexport\s+(async\s+function\*?|function\*?|class|var|let|const)\s+(\w+)/g, (m, kw, name) => { exportsList.add(name); return `${kw} ${name}`; })
+      .replace(/\bexport\s+default\s+/g, 'var __default = ')
+      .replace(/^\s*export\s*\{[^}]*\};?/gm, '');
+    const getters = [...exportsList].map((n) => `get ${n}() { return typeof ${n} === 'undefined' ? undefined : ${n}; }`).join(', ');
+    return `${code}\n;return { ${getters} };`;
+  }
+
+  const ARG_NAMES = ['engine', 'thisLayer', 'thisScene', 'thisObject', 'input', 'shared', 'localStorage', 'console', 'createScriptProperties', 'Vec2', 'Vec3', 'Vec4', 'WEMath', 'WEColor', '__modules'];
+
+  class ScriptHost {
+    constructor(scene) {
+      this.scene = scene;
+      this.shared = {};
+      this.scripts = [];
+      this.timers = new Set();
+      const self = this;
+      const store = (k) => `we:${scene.base}:${k}`;
+      this.localStorage = {
+        get: (k) => { try { const v = window.localStorage.getItem(store(k)); return v == null ? undefined : JSON.parse(v); } catch { return undefined; } },
+        set: (k, v) => { try { window.localStorage.setItem(store(k), JSON.stringify(v)); } catch { /* full */ } },
+        remove: (k) => { try { window.localStorage.removeItem(store(k)); } catch { /* ignore */ } },
+        clear: () => {},
+      };
+      this.audioBuffers = [];
+      this.engine = {
+        AUDIO_RESOLUTION_16: 16,
+        AUDIO_RESOLUTION_32: 32,
+        AUDIO_RESOLUTION_64: 64,
+        runtime: 0,
+        frametime: 0,
+        timeOfDay: 0,
+        get screenResolution() { return new Vec2(scene.canvas.width, scene.canvas.height); },
+        get canvasSize() { return new Vec2(scene.sceneW, scene.sceneH); },
+        get userProperties() { const o = {}; for (const [k, v] of Object.entries(scene.props || {})) o[k] = v && typeof v === 'object' && 'value' in v ? v.value : v; return o; },
+        colorScheme: new Vec3(0.5, 0.5, 0.5),
+        registerAudioBuffers(res) {
+          const n = [16, 32, 64].includes(res) ? res : 64;
+          const buf = { left: new Float32Array(n), right: new Float32Array(n), average: new Float32Array(n), resolution: n };
+          self.audioBuffers.push(buf);
+          scene.wantsAudio = true;
+          return buf;
+        },
+        setTimeout: (fn, ms) => { const t = setTimeout(() => { self.timers.delete(t); self.safe(fn); }, ms); self.timers.add(t); return t; },
+        setInterval: (fn, ms) => { const t = setInterval(() => self.safe(fn), ms); self.timers.add(t); return t; },
+        clearTimeout: (t) => { clearTimeout(t); self.timers.delete(t); },
+        clearInterval: (t) => { clearInterval(t); self.timers.delete(t); },
+        isDesktopDevice: () => true,
+        isMobileDevice: () => false,
+        isWallpaper: () => true,
+        isScreensaver: () => false,
+        isRunningInEditor: () => false,
+        openUserShortcut: () => {},
+      };
+      this.input = {
+        get cursorWorldPosition() { const p = scene.pointer || [0.5, 0.5]; return new Vec3(p[0] * scene.sceneW, (1 - p[1]) * scene.sceneH, 0); },
+        get cursorScreenPosition() { const p = scene.pointer || [0.5, 0.5]; return new Vec2(p[0] * scene.canvas.width, p[1] * scene.canvas.height); },
+        cursorLeftDown: false,
+      };
+      this.thisScene = {
+        getLayer: (name) => { const l = scene.layers.find((x) => x.name === name); return l ? self.proxy(l) : null; },
+        getLayerIndex: (p) => scene.layers.indexOf(p && p.__layer),
+        getLayerCount: () => scene.layers.length,
+        enumerateLayers: () => scene.layers.map((l) => self.proxy(l)),
+        createLayer: (def) => self.createLayer(def),
+        destroyLayer: (p) => { const l = p && p.__layer; if (l) l.destroyed = true; },
+        sortLayer: (p, idx) => {
+          const l = p && p.__layer;
+          const i = scene.layers.indexOf(l);
+          if (i < 0) return;
+          scene.layers.splice(i, 1);
+          scene.layers.splice(Math.max(0, Math.min(scene.layers.length, idx)), 0, l);
+        },
+        get clearColor() { return new Vec3(scene.clear); },
+        set clearColor(v) { scene.clear = parts(v, 3); },
+      };
+    }
+
+    safe(fn, ...args) {
+      try { return fn(...args); } catch (err) { warn('script', err && err.message); return undefined; }
+    }
+
+    proxy(l) {
+      if (l.__proxy) return l.__proxy;
+      const scene = this.scene;
+      const vecProp = (key, n) => ({
+        get: () => new (n === 2 ? Vec2 : Vec3)(l[key]),
+        set: (v) => { l[key] = parts(v, n); },
+        enumerable: true,
+      });
+      const p = { __layer: l };
+      Object.defineProperties(p, {
+        name: { get: () => l.name, enumerable: true },
+        origin: vecProp('origin', 3),
+        scale: vecProp('scale', 3),
+        angles: {
+          get: () => new Vec3(l.angles.map((a) => (a * 180) / Math.PI)),
+          set: (v) => { l.angles = parts(v, 3).map((a) => (a * Math.PI) / 180); },
+          enumerable: true,
+        },
+        size: vecProp('size', 2),
+        color: vecProp('color', 3),
+        alpha: { get: () => l.alpha, set: (v) => { l.alpha = Number(v); }, enumerable: true },
+        visible: { get: () => scene.V.bool(l.visible, true), set: (v) => { l.visible = !!v; }, enumerable: true },
+        alignment: { get: () => l.alignment, set: (v) => { l.alignment = String(v).toLowerCase(); }, enumerable: true },
+        text: { get: () => l.textValue, set: (v) => { if (l.kind === 'text') l.textValue = String(v); }, enumerable: true },
+        originalOrigin: { get: () => new Vec3(l.originalOrigin || l.origin), enumerable: true },
+        parallaxDepth: { get: () => new Vec2(l.parallaxDepth || [0, 0]), set: (v) => { l.parallaxDepth = parts(v, 2); } },
+      });
+      p.getParent = () => null;
+      p.getChildren = () => [];
+      p.getTextureAnimation = () => this.textureAnimation(l);
+      p.getAnimation = () => null;
+      p.play = () => {}; p.stop = () => {}; p.pause = () => {};
+      l.__proxy = p;
+      return p;
+    }
+
+    textureAnimation(l) {
+      const tex = l.tex;
+      const frames = (tex && tex.frames) || [];
+      const ctl = l.anim || (l.anim = { playing: true, frame: null, rate: 1 });
+      return {
+        get frameCount() { return frames.length || 1; },
+        get rate() { return ctl.rate; }, set rate(v) { ctl.rate = Number(v) || 0; },
+        play: () => { ctl.playing = true; ctl.frame = null; },
+        stop: () => { ctl.playing = false; ctl.frame = 0; },
+        pause: () => { ctl.playing = false; },
+        isPlaying: () => ctl.playing,
+        setFrame: (f) => { ctl.playing = false; ctl.frame = Math.max(0, Math.min((frames.length || 1) - 1, Math.floor(f))); },
+        getFrame: () => (ctl.frame == null ? 0 : ctl.frame),
+      };
+    }
+
+    createLayer(def) {
+      // Supported: cloning an existing image layer (common in audio-bar scripts) or a model path.
+      const scene = this.scene;
+      let src = null;
+      if (def && def.__layer) src = def.__layer;
+      else if (typeof def === 'string') src = scene.layers.find((l) => l.modelPath === def);
+      else if (def && typeof def === 'object' && def.image) src = scene.layers.find((l) => l.modelPath === def.image);
+      if (!src) return this.proxy({ name: 'dummy', kind: 'dummy', origin: [0, 0, 0], scale: [1, 1, 1], angles: [0, 0, 0], size: [0, 0], color: [1, 1, 1], alpha: 0, visible: false, effects: [] });
+      const clone = { ...src, effects: [], __proxy: null, scripts: [], origin: src.origin.slice(), scale: src.scale.slice(), angles: src.angles.slice(), color: src.color.slice() };
+      if (def && typeof def === 'object' && !def.__layer) {
+        const V = scene.V;
+        if (def.origin) clone.origin = V.vec(def.origin, 3, clone.origin);
+        if (def.scale) clone.scale = V.vec(def.scale, 3, clone.scale);
+        if (def.angles) clone.angles = V.vec(def.angles, 3, clone.angles);
+        if (def.name) clone.name = def.name;
+      }
+      scene.layers.push(clone);
+      scene.animated = true;
+      return this.proxy(clone);
+    }
+
+    /** Compiles a script attached to `layer.prop` ('origin', 'visible', 'text', ...). */
+    add(layer, prop, spec) {
+      const code = spec && spec.script;
+      if (!code) return;
+      let mod;
+      try {
+        const body = transformModule(code);
+        const overrides = spec.scriptproperties || null;
+        // eslint-disable-next-line no-new-func
+        const fn = new Function(...ARG_NAMES, body);
+        mod = fn(this.engine, this.proxy(layer), this.thisScene, this.proxy(layer), this.input, this.shared, this.localStorage, console,
+          () => createScriptProperties(overrides), Vec2, Vec3, Vec4, WEMath, WEColor, { WEMath, WEColor, WEVector: { Vec2, Vec3, Vec4 } });
+      } catch (err) {
+        warn('script não compilou', layer.name, prop, err.message);
+        return;
+      }
+      const s = { layer, prop, mod, errors: 0, inited: false };
+      this.scripts.push(s);
+      this.scene.animated = true;
+    }
+
+    getProp(s) {
+      const p = this.proxy(s.layer);
+      return p[s.prop] !== undefined ? p[s.prop] : s.layer[s.prop];
+    }
+
+    setProp(s, v) {
+      if (v === undefined) return;
+      const p = this.proxy(s.layer);
+      try { p[s.prop] = v; } catch { s.layer[s.prop] = v; }
+    }
+
+    run(fnName, s, value) {
+      const f = s.mod && s.mod[fnName];
+      if (typeof f !== 'function') return undefined;
+      try { return f(value); } catch (err) {
+        if (++s.errors <= 3) warn('script', s.layer.name, s.prop, fnName, err.message);
+        if (s.errors > 20) s.mod = null;
+        return undefined;
+      }
+    }
+
+    update(time, dt, bands) {
+      const d = new Date();
+      Object.assign(this.engine, { runtime: time, frametime: dt, timeOfDay: (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400 });
+      for (const b of this.audioBuffers) {
+        if (!bands) continue;
+        const src = bands(b.resolution);
+        b.left.set(src[0]); b.right.set(src[1]);
+        for (let i = 0; i < b.resolution; i++) b.average[i] = (src[0][i] + src[1][i]) / 2;
+      }
+      for (const s of this.scripts) {
+        if (!s.mod) continue;
+        if (!s.inited) {
+          s.inited = true;
+          const r = this.run('init', s, this.getProp(s));
+          if (r !== undefined) this.setProp(s, r);
+        }
+        const r = this.run('update', s, this.getProp(s));
+        if (r !== undefined) this.setProp(s, r);
+      }
+    }
+
+    applyUserProperties(props) {
+      for (const s of this.scripts) this.run('applyUserProperties', s, props);
+    }
+
+    destroy() {
+      for (const t of this.timers) { clearTimeout(t); clearInterval(t); }
+      this.timers.clear();
+    }
+  }
+
+  // ================================================================ text layers
+  const fontCache = new Map();
+  async function loadFont(scene, font) {
+    if (!font) return 'sans-serif';
+    const f = String(font);
+    const sys = /^systemfont_(.+)$/i.exec(f);
+    if (sys) return sys[1].replace(/_/g, ' ');
+    if (!/\.(ttf|otf|woff2?)$/i.test(f)) return 'sans-serif';
+    const key = scene.base + f;
+    if (!fontCache.has(key)) {
+      fontCache.set(key, (async () => {
+        const buf = await scene.fetchBuf(f);
+        if (!buf) return 'sans-serif';
+        const family = 'wefont_' + Math.abs([...key].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7));
+        const face = new FontFace(family, buf);
+        await face.load();
+        document.fonts.add(face);
+        return family;
+      })().catch((err) => { warn('fonte', f, err.message); return 'sans-serif'; }));
+    }
+    return fontCache.get(key);
+  }
+
+  // WE's point size maps to ~5 scene units per point (measured against WE's own rendering).
+  const TEXT_UNITS_PER_POINT = 5;
+
+  /**
+   * Renders a text layer into its texture when the text (or style) changed. Text sits inside the
+   * layer's box (`size`, in layer units) with WE's alignment and padding; it is rasterised at the
+   * on-screen resolution (x2) so it stays sharp at any scale.
+   */
+  function renderText(scene, l) {
+    const text = l.textValue == null ? '' : String(l.textValue);
+    const W = scene.world ? scene.world(l) : { s: l.scale };
+    const k = Math.min(8, Math.max(0.25, (scene.view ? scene.view.s : 1) * Math.max(Math.abs(W.s[0]), Math.abs(W.s[1])) * 2));
+    const key = `${text}|${l.family}|${l.pointsize}|${k.toFixed(3)}`;
+    if (l.textKey === key && l.tex) return;
+    l.textKey = key;
+    const gl = scene.gl;
+    const fontUnits = l.pointsize * TEXT_UNITS_PER_POINT;
+    const px = Math.max(2, fontUnits * k);
+    const c = l.canvas || (l.canvas = document.createElement('canvas'));
+    const ctx = c.getContext('2d');
+    const font = `${px}px "${l.family}", sans-serif`;
+    ctx.font = font;
+    const lines = text.split('\n');
+    const lineH = px * 1.2;
+    const textW = Math.max(1, ...lines.map((s) => ctx.measureText(s).width));
+    const textH = lineH * lines.length;
+    const pad = (l.padding || 0) * k;
+    // Box: the layer's own size; grows (around its alignment) when the text doesn't fit.
+    const box = l.box || [0, 0];
+    const bw = Math.max(box[0] * k, textW + pad * 2);
+    const bh = Math.max(box[1] * k, textH + pad * 2);
+    c.width = Math.min(8192, Math.ceil(bw));
+    c.height = Math.min(8192, Math.ceil(bh));
+    ctx.font = font;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#fff';
+    ctx.textBaseline = 'middle';
+    const ha = l.halign;
+    ctx.textAlign = ha === 'left' ? 'left' : ha === 'right' ? 'right' : 'center';
+    const x = ha === 'left' ? pad : ha === 'right' ? c.width - pad : c.width / 2;
+    const va = l.valign;
+    const top = va === 'top' ? pad : va === 'bottom' ? c.height - pad - textH : (c.height - textH) / 2;
+    lines.forEach((s, i) => ctx.fillText(s, x, top + lineH * (i + 0.5)));
+    if (!l.glTex) l.glTex = scene.newTex(true);
+    gl.bindTexture(gl.TEXTURE_2D, l.glTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    l.tex = { tex: l.glTex, w: c.width, h: c.height, tw: c.width, th: c.height, iw: c.width, ih: c.height, uvW: 1, uvH: 1 };
+    l.size = [c.width / k, c.height / k];
+  }
+
+  // ================================================================ particles
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const rndVec = (V, min, max, n = 3) => { const a = V.vec(min, n, new Array(n).fill(0)); const b = V.vec(max, n, a); return a.map((x, i) => rnd(x, b[i])); };
+
+  class ParticleSystem {
+    constructor(scene, def, obj, tex, blending) {
+      const V = scene.V;
+      this.scene = scene;
+      this.def = def;
+      this.tex = tex;
+      this.blending = blending;
+      const io = obj.instanceoverride || {};
+      const num = (k, d) => V.num(io[k], d);
+      this.over = {
+        count: num('count', 1), rate: num('rate', 1), size: num('size', 1), lifetime: num('lifetime', 1),
+        speed: num('speed', 1), alpha: num('alpha', 1), color: io.color ? V.vec(io.color, 3, [1, 1, 1]) : io.colorn ? V.vec(io.colorn, 3, [1, 1, 1]) : null,
+      };
+      this.max = Math.max(1, Math.min(20000, Math.round((Number(def.maxcount) || 100) * this.over.count)));
+      this.particles = [];
+      this.emitters = (def.emitter || []).map((e) => ({ ...e, acc: 0, done: false }));
+      this.init = def.initializer || [];
+      this.ops = def.operator || [];
+      this.renderer = (def.renderer || [])[0] || { name: 'sprite' };
+      this.time = 0;
+      const start = Math.min(30, Number(def.starttime) || 0);
+      for (let t = 0; t < start; t += 1 / 20) this.step(1 / 20);
+    }
+
+    spawn(e) {
+      const V = this.scene.V;
+      const p = { pos: [0, 0, 0], vel: [0, 0, 0], life: 1, age: 0, size: 20, color: [1, 1, 1], alpha: 1, rot: 0, av: 0, seed: Math.random() };
+      const origin = V.vec(e.origin, 3, [0, 0, 0]);
+      const dirs = V.vec(e.directions, 3, [1, 1, 0]);
+      const dmax = V.vec(e.distancemax, 3, [0, 0, 0]);
+      const dmin = V.vec(e.distancemin, 3, [0, 0, 0]);
+      if (e.name === 'boxrandom') {
+        p.pos = origin.map((o, i) => o + rnd(-dmax[i], dmax[i]));
+      } else {
+        // sphererandom: random direction (masked by `directions`), distance in [min, max]
+        let d = [rnd(-1, 1) * dirs[0], rnd(-1, 1) * dirs[1], rnd(-1, 1) * dirs[2]];
+        const len = Math.hypot(...d) || 1;
+        d = d.map((x) => x / len);
+        const dist = rnd(dmin[0], dmax[0]);
+        p.pos = origin.map((o, i) => o + d[i] * dist);
+      }
+      for (const it of this.init) {
+        switch (it.name) {
+          case 'lifetimerandom': p.life = rnd(V.num(it.min, 1), V.num(it.max, 1)); break;
+          case 'sizerandom': p.size = rnd(V.num(it.min, 20), V.num(it.max, 20)); break;
+          case 'velocityrandom': p.vel = rndVec(V, it.min, it.max); break;
+          case 'colorrandom': p.color = rndVec(V, it.min, it.max).map((x) => x / 255); break;
+          case 'alpharandom': p.alpha = rnd(V.num(it.min, 1), V.num(it.max, 1)); break;
+          case 'rotationrandom': p.rot = rndVec(V, it.min, it.max)[2] || V.num(it.min, 0); break;
+          case 'angularvelocityrandom': p.av = rndVec(V, it.min, it.max)[2]; break;
+          case 'turbulentvelocityrandom': {
+            const sp = rnd(V.num(it.speedmin, 100), V.num(it.speedmax, 250)) * this.audioFactor(it);
+            const a = Math.random() * Math.PI * 2;
+            p.vel = [p.vel[0] + Math.cos(a) * sp, p.vel[1] + Math.sin(a) * sp, p.vel[2]];
+            break;
+          }
+          default: break;
+        }
+      }
+      p.life *= this.over.lifetime;
+      p.size *= this.over.size;
+      p.vel = p.vel.map((x) => x * this.over.speed);
+      p.alpha *= this.over.alpha;
+      // WE: the instance colour replaces the initializer colour (it is not a tint).
+      if (this.over.color) p.color = this.over.color.slice();
+      p.baseSize = p.size;
+      p.baseAlpha = p.alpha;
+      this.particles.push(p);
+    }
+
+    /** WE audio response (audioprocessingmode): 0..1 from the current level mapped through audioprocessingbounds. */
+    audioFactor(o) {
+      const mode = Number(o && o.audioprocessingmode) || 0;
+      if (!mode) return 1;
+      const bands = this.scene.audio && this.scene.audio[16];
+      if (!bands) return 0;
+      const V = this.scene.V;
+      const s = Math.max(0, Math.min(15, V.num(o.audioprocessingfrequencystart, 0) | 0));
+      const e = Math.max(s, Math.min(15, V.num(o.audioprocessingfrequencyend, 15) | 0));
+      let l = 0;
+      let r = 0;
+      for (let i = s; i <= e; i++) { l += bands[0][i]; r += bands[1][i]; }
+      const n = e - s + 1;
+      const amp = mode === 2 ? l / n : mode === 3 ? r / n : Math.max(l, r) / n;
+      const b = V.vec(o.audioprocessingbounds, 2, [0, 1]);
+      const span = b[1] - b[0];
+      return Math.max(0, Math.min(1, span > 0 ? (amp - b[0]) / span : amp >= b[0] ? 1 : 0));
+    }
+
+    step(dt) {
+      const V = this.scene.V;
+      this.time += dt;
+      for (const e of this.emitters) {
+        if (e.done) continue;
+        const rate = V.num(e.rate, 5) * this.over.rate * this.audioFactor(e);
+        if (e.instantaneous) {
+          const n = Math.round(V.num(e.instantaneous, 0));
+          for (let i = 0; i < n && this.particles.length < this.max; i++) this.spawn(e);
+          e.done = true;
+          continue;
+        }
+        e.acc += rate * dt;
+        while (e.acc >= 1) {
+          e.acc -= 1;
+          if (this.particles.length < this.max) this.spawn(e);
+        }
+      }
+      const alive = [];
+      for (const p of this.particles) {
+        p.age += dt;
+        if (p.age >= p.life) continue;
+        const t = p.age / p.life;
+        let alphaMul = 1;
+        for (const op of this.ops) {
+          switch (op.name) {
+            case 'movement': {
+              const g = V.vec(op.gravity, 3, [0, 0, 0]);
+              const drag = V.num(op.drag, 0);
+              for (let i = 0; i < 3; i++) { p.vel[i] += g[i] * dt; p.vel[i] *= Math.max(0, 1 - drag * dt); }
+              break;
+            }
+            case 'angularmovement': {
+              const f = V.vec(op.force, 3, [0, 0, 0]);
+              p.av += f[2] * dt;
+              p.av *= Math.max(0, 1 - V.num(op.drag, 0) * dt);
+              break;
+            }
+            case 'alphafade': {
+              const fi = V.num(op.fadeintime, 0.5);
+              const fo = V.num(op.fadeouttime, 0.5);
+              if (fi > 0 && t < fi) alphaMul *= t / fi;
+              if (fo > 0 && t > 1 - fo) alphaMul *= (1 - t) / fo;
+              break;
+            }
+            case 'oscillatealpha': {
+              const fr = (V.num(op.frequencymin, 1) + V.num(op.frequencymax, 1)) / 2;
+              const lo = V.num(op.scalemin, 0); const hi = V.num(op.scalemax, 1);
+              alphaMul *= lo + (hi - lo) * (0.5 + 0.5 * Math.sin((p.age * fr + p.seed) * Math.PI * 2));
+              break;
+            }
+            case 'sizechange': {
+              const st = V.num(op.starttime, 0); const et = V.num(op.endtime, 1);
+              const k = Math.min(1, Math.max(0, (t - st) / ((et - st) || 1)));
+              p.size = p.baseSize * (V.num(op.startvalue, 1) + (V.num(op.endvalue, 0) - V.num(op.startvalue, 1)) * k);
+              break;
+            }
+            case 'turbulence': {
+              const sp = (V.num(op.speedmin, 100) + V.num(op.speedmax, 250)) / 2;
+              const sc = V.num(op.scale, 0.01) || 0.01;
+              const ts = V.num(op.timescale, 1);
+              const n1 = Math.sin(p.pos[1] * sc + this.time * ts + p.seed * 6.28);
+              const n2 = Math.cos(p.pos[0] * sc - this.time * ts + p.seed * 3.14);
+              p.vel[0] += n1 * sp * dt; p.vel[1] += n2 * sp * dt;
+              break;
+            }
+            case 'vortex':
+            case 'vortex_v2': {
+              const sp = V.num(op.speedinner, V.num(op.speed, 100)) * (op.audioprocessingmode ? this.audioFactor(op) : 1);
+              const ang = Math.atan2(p.pos[1], p.pos[0]) + Math.PI / 2;
+              p.vel[0] += Math.cos(ang) * sp * dt; p.vel[1] += Math.sin(ang) * sp * dt;
+              break;
+            }
+            case 'controlpointattract': {
+              const sc = V.num(op.scale, 100);
+              const len = Math.hypot(p.pos[0], p.pos[1]) || 1;
+              p.vel[0] -= (p.pos[0] / len) * sc * dt; p.vel[1] -= (p.pos[1] / len) * sc * dt;
+              break;
+            }
+            default: break;
+          }
+        }
+        for (let i = 0; i < 3; i++) p.pos[i] += p.vel[i] * dt;
+        p.rot += p.av * dt;
+        p.alphaNow = p.baseAlpha * alphaMul;
+        alive.push(p);
+      }
+      this.particles = alive;
+    }
+  }
+
+  window.WeSceneExtras = { ScriptHost, ParticleSystem, loadFont, renderText, Vec2, Vec3, Vec4, WEMath, WEColor };
+})();

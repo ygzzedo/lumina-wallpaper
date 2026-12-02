@@ -1,0 +1,88 @@
+{
+  "name": "lumina-wallpaper",
+  "productName": "Lumina Wallpaper",
+  "version": "1.0.0",
+  "description": "Wallpapers animados para Windows, compatíveis com a biblioteca do Wallpaper Engine.",
+  "author": "Ygor Azevedo",
+  "main": "src/main/main.js",
+  "private": true,
+  "os": [
+    "win32"
+  ],
+  "scripts": {
+    "start": "electron .",
+    "icons": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-icons.ps1",
+    "art": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-installer-art.ps1",
+    "dist": "electron-builder --win --x64",
+    "dist:dir": "electron-builder --win --x64 --dir"
+  },
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "dependencies": {
+    "koffi": "^3.4.0"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "allowScripts": {
+    "koffi@3.4.0": true,
+    "electron-winstaller@5.4.0": false
+  },
+  "build": {
+    "appId": "com.lumina.wallpaper",
+    "productName": "Lumina Wallpaper",
+    "copyright": "© 2026 Ygor Azevedo",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "samples/**/*",
+      "package.json",
+      "!**/*.map"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/koffi/**",
+      "node_modules/@koromix/**"
+    ],
+    "win": {
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ],
+      "icon": "assets/icon.ico",
+      "executableName": "Lumina",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Lumina Wallpaper",
+      "menuCategory": false,
+      "license": "build/license.txt",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico",
+      "installerSidebar": "build/installerSidebar.bmp",
+      "uninstallerSidebar": "build/installerSidebar.bmp",
+      "installerHeader": "build/installerHeader.bmp",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "multiLanguageInstaller": true,
+      "installerLanguages": ["pt_BR", "en_US", "es_ES"],
+      "uninstallDisplayName": "Lumina Wallpaper",
+      "artifactName": "Lumina-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Lumina-Portable-${version}.${ext}"
+    }
+  }
+}

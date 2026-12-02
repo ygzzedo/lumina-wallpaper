@@ -1,0 +1,40 @@
+﻿LUMINA WALLPAPER
+Criado e mantido por Ygor Azevedo
+
+TERMOS DE USO
+
+1. Sobre o software. O Lumina Wallpaper ("Lumina") é um aplicativo gratuito para Windows criado e mantido por Ygor Azevedo. Ele é fornecido "como está", sem garantias de qualquer tipo.
+
+2. Seus arquivos. O Lumina funciona com arquivos que já estão no seu computador. Wallpapers importados são copiados para a pasta da biblioteca; os do Wallpaper Engine são lidos no lugar, sem cópia.
+
+3. Conteúdo de terceiros. Você é responsável pelos direitos sobre os wallpapers que usa e envia. Itens do Steam Workshop são licenciados para uso com o Wallpaper Engine: use-os apenas no seu computador e não os redistribua.
+
+4. Wallpaper Engine. O Lumina não é afiliado à Wallpaper Engine nem à Valve. A compatibilidade lê a sua instalação local e não acessa os servidores da Steam.
+
+5. Privacidade. O Lumina não coleta dados pessoais e não envia nada para a internet. Configurações e biblioteca ficam no seu computador.
+
+6. Recursos do sistema. Para wallpapers que reagem à música, o Lumina analisa o áudio do sistema localmente, apenas enquanto um wallpaper pedir. Páginas de terceiros rodam isoladas, sem acesso a câmera, microfone, tela ou arquivos.
+
+7. Responsabilidade. O autor não se responsabiliza por danos, perda de dados ou mau funcionamento decorrentes do uso do Lumina ou de conteúdo de terceiros.
+
+8. Alterações. Estes termos podem mudar em versões futuras; quando isso acontecer, o Lumina pedirá um novo aceite.
+
+----------------------------------------
+
+TERMS OF USE
+
+1. About the software. Lumina Wallpaper ("Lumina") is a free Windows app created and maintained by Ygor Azevedo. It is provided "as is", without warranties of any kind.
+
+2. Your files. Lumina works with files already on your computer. Imported wallpapers are copied to the library folder; Wallpaper Engine ones are read in place, without copying.
+
+3. Third-party content. You are responsible for the rights to the wallpapers you use and upload. Steam Workshop items are licensed for use with Wallpaper Engine: use them only on your own computer and do not redistribute them.
+
+4. Wallpaper Engine. Lumina is not affiliated with Wallpaper Engine or Valve. Compatibility reads your local installation and never contacts Steam servers.
+
+5. Privacy. Lumina does not collect personal data and sends nothing to the internet. Settings and library stay on your computer.
+
+6. System resources. For music-reactive wallpapers, Lumina analyses system audio locally, only while a wallpaper asks for it. Third-party pages run isolated, with no access to camera, microphone, screen or files.
+
+7. Liability. The author is not liable for damage, data loss or malfunction arising from the use of Lumina or third-party content.
+
+8. Changes. These terms may change in future versions; when they do, Lumina will ask you to accept them again.

@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Gradiente Líquido</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0d0820}
+  #field{position:fixed;inset:-10%;filter:blur(70px) saturate(1.25)}
+  .blob{position:absolute;left:0;top:0;width:46vmax;height:46vmax;margin:-23vmax 0 0 -23vmax;border-radius:50%;mix-blend-mode:screen;will-change:transform}
+  #grain{position:fixed;inset:0;opacity:.07;pointer-events:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+</style>
+</head><body><div id="field"></div><div id="grain"></div>
+<script>
+const colors = ['#ff3d7f', '#7b2ff7', '#00c2ff', '#ff9a3d', '#3dffb0', '#f74fd0'];
+const field = document.getElementById('field');
+const blobs = colors.map((col, i) => {
+  const el = document.createElement('div');
+  el.className = 'blob';
+  el.style.background = `radial-gradient(circle, ${col} 0%, ${col}cc 35%, transparent 70%)`;
+  field.appendChild(el);
+  return { el, ax: 0.32 + Math.random() * 0.12, ay: 0.3 + Math.random() * 0.12, fx: 0.031 + i * 0.007, fy: 0.023 + i * 0.009, p: i * 1.7, s: 0.8 + Math.random() * 0.5 };
+});
+function frame(t) {
+  const w = innerWidth * 1.2, h = innerHeight * 1.2;
+  for (const b of blobs) {
+    const x = w * (0.5 + b.ax * Math.sin(t * b.fx * 6.28 + b.p));
+    const y = h * (0.5 + b.ay * Math.cos(t * b.fy * 6.28 + b.p * 1.3));
+    const s = b.s * (0.85 + 0.2 * Math.sin(t * 0.21 + b.p));
+    b.el.style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+  }
+}
+let paused = false, raf = 0;
+function loop(now) { raf = 0; frame(now / 1000); if (!paused) raf = requestAnimationFrame(loop); }
+function start() { if (!raf) raf = requestAnimationFrame(loop); }
+addEventListener('message', (e) => {
+  if (e.data && e.data.lumina === 'state') { paused = !!e.data.paused; if (paused) { cancelAnimationFrame(raf); raf = 0; } else start(); }
+});
+frame(performance.now() / 1000); start();
+</script></body></html>

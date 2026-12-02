@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Lumina Player</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; cursor: none; }
+  #stage { position: fixed; inset: 0; }
+  .layer { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; opacity: 0; transition: opacity .6s ease; background: #000; }
+  .layer.on { opacity: 1; }
+  .fit-cover { object-fit: cover; }
+  .fit-contain { object-fit: contain; }
+  .fit-fill { object-fit: fill; }
+  .fit-center { object-fit: none; }
+  .preview .layer { transition: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="audio.js"></script>
+<script src="shader-compat.js"></script>
+<script src="scene-extras.js"></script>
+<script src="scene.js"></script>
+<script src="player.js"></script>
+</body>
+</html>

@@ -1,0 +1,948 @@
+const { app, BrowserWindow, ipcMain, dialog, screen, Tray, Menu, nativeImage, shell, protocol, session, desktopCapturer, powerMonitor } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { pathToFileURL } = require('url');
+const desktop = require('./desktop');
+const { Library, VIDEO_EXT, IMAGE_EXT, WEB_EXT } = require('./library');
+const { Settings } = require('./settings');
+const { WallpaperEngineLibrary } = require('./wallpaper-engine');
+const features = require('./features');
+const i18n = require('../shared/i18n');
+
+if (process.platform !== 'win32') {
+  console.error('Lumina Wallpaper suporta apenas Windows.');
+  app.exit(1);
+}
+
+app.setAppUserModelId('com.lumina.wallpaper');
+// Dev/testing: run against a separate profile without touching the real library.
+if (process.env.LUMINA_USER_DATA) app.setPath('userData', process.env.LUMINA_USER_DATA);
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+// - Media keys stay with real players.
+// - Native occlusion tracking would treat the wallpaper (behind the icon layer) as hidden.
+// - No spare renderer process kept warm in the background.
+app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling,MediaSessionService,CalculateNativeWinOcclusion,SpareRendererForSitePerProcess');
+app.commandLine.appendSwitch('disable-background-networking');
+
+// Serves the local Wallpaper Engine library (see wallpaper-engine.js).
+protocol.registerSchemesAsPrivileged([{ scheme: 'lumina-we', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+
+const ROOT = path.join(__dirname, '..', '..');
+const ASSETS = path.join(ROOT, 'assets');
+const PLAYER_HTML = path.join(__dirname, '..', 'player', 'player.html');
+const PLAYER_PRELOAD = path.join(__dirname, 'player-preload.js');
+
+let settings;
+let library;
+let we = null;
+let winSync = null;
+const TERMS_VERSION = 1;
+const QUALITY_SCALE = { low: 0.6, medium: 0.8, high: 1, ultra: 1 };
+const lang = () => i18n.resolve(settings.get('language'), app.getLocale());
+const tr = (key, vars) => i18n.t(lang(), key, vars);
+let mainWin = null;
+let tray = null;
+let quitting = false;
+const walls = new Map(); // displayId -> { win, wallpaperId, phys, host, ready, state }
+
+// ---------------------------------------------------------------- helpers
+
+const fileUrl = (p) => pathToFileURL(p).href;
+
+function displaysInfo() {
+  return screen.getAllDisplays()
+    .sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y)
+    .map((d, i) => {
+      const phys = screen.dipToScreenRect(null, d.bounds);
+      return {
+        id: String(d.id),
+        index: i + 1,
+        label: `Monitor ${i + 1}`,
+        primary: d.id === screen.getPrimaryDisplay().id,
+        bounds: d.bounds,
+        phys,
+        resolution: `${Math.round(d.size.width * d.scaleFactor)}×${Math.round(d.size.height * d.scaleFactor)}`,
+      };
+    });
+}
+
+const weEnabled = () => settings.get('weEnabled') !== false;
+const getItem = (id) => library.get(id) || (weEnabled() && we ? we.get(id) : null);
+const allItems = () => [...library.list(), ...(weEnabled() && we ? we.list() : [])];
+const weUrl = (item, rel = '') => `lumina-we://w/${item.id}/${rel}`;
+
+/** Current values of a WE wallpaper's user properties, in WE's { name: { value } } format. */
+function weValues(item) {
+  const saved = (settings.data.props[item.id] || {}).we || {};
+  const out = {};
+  for (const p of item.weProps || []) {
+    if (p.type === 'text') continue;
+    out[p.name] = { value: p.name in saved ? saved[p.name] : p.value, type: p.type };
+  }
+  return out;
+}
+
+function itemForUi(item) {
+  if (item.source === 'we') {
+    return {
+      id: item.id, title: item.title, type: item.type, tags: item.tags, size: item.size, createdAt: item.createdAt,
+      source: 'we', workshopId: item.workshopId, readOnly: true, weProps: item.weProps, contentRating: item.contentRating,
+      fileUrl: item.type === 'video' ? fileUrl(item.filePath) : item.type === 'web' ? weUrl(item, item.file) : null,
+      previewUrl: item.previewPath ? fileUrl(item.previewPath) : null,
+    };
+  }
+  return {
+    source: 'lumina',
+    id: item.id,
+    title: item.title,
+    type: item.type,
+    tags: item.tags,
+    size: item.size,
+    builtin: item.builtin,
+    description: item.description || '',
+    rating: item.rating || 'everyone',
+    author: item.author || '',
+    createdAt: item.createdAt,
+    fileUrl: fileUrl(item.filePath),
+    previewUrl: item.previewPath ? `${fileUrl(item.previewPath)}?v=${Math.round(item.previewVersion)}` : null,
+  };
+}
+
+function buildState() {
+  const s = settings.data;
+  return {
+    items: allItems().map(itemForUi),
+    displays: displaysInfo().map(({ phys, ...d }) => d),
+    assignments: s.assignments,
+    props: s.props,
+    settings: (() => { const { props, assignments, originalWindowsWallpaper, ...rest } = s; return { ...rest, weEnabled: s.weEnabled !== false }; })(),
+    language: lang(),
+    termsVersion: TERMS_VERSION,
+    onBattery: powerMonitor.isOnBatteryPower(),
+    libraryPath: library.root,
+    we: { enabled: weEnabled(), found: !!(we && we.info.found), dirs: we ? we.info.contentDirs : [], count: we ? we.list().length : 0, extraDirs: settings.get('weExtraDirs') || [] },
+    version: app.getVersion(),
+  };
+}
+
+let pushTimer = null;
+function pushState() {
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => {
+    if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('state', buildState());
+    updateTrayMenu();
+  }, 30);
+}
+
+// ---------------------------------------------------------------- wallpaper windows
+
+function playerConfig(entry) {
+  const item = getItem(entry.wallpaperId);
+  if (!item) return null;
+  let url = fileUrl(item.filePath);
+  if (item.source === 'we' && item.type === 'web') url = weUrl(item, item.file);
+  if (item.source === 'we' && item.type === 'scene') url = weUrl(item, 'vfs/');
+  return {
+    id: item.id,
+    type: item.type,
+    source: item.source || 'lumina',
+    url,
+    previewUrl: item.previewPath ? fileUrl(item.previewPath) : null,
+    weProps: item.source === 'we' ? weValues(item) : null,
+    sceneFile: item.type === 'scene' ? item.file : null,
+    props: settings.propsFor(item.id),
+    masterVolume: settings.get('masterVolume'),
+    fps: settings.get('fps'),
+    renderScale: QUALITY_SCALE[settings.get('quality')] ?? settings.get('renderScale') ?? 1,
+    adaptive: settings.get('adaptive') !== false && settings.get('quality') !== 'ultra',
+    state: entry.state,
+  };
+}
+
+function sendConfig(entry) {
+  const cfg = playerConfig(entry);
+  entry.isScene = !!cfg && cfg.type === 'scene';
+  if (cfg && entry.ready && !entry.win.isDestroyed()) entry.win.webContents.send('player:config', cfg);
+}
+
+function createWall(display, wallpaperId) {
+  const win = new BrowserWindow({
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+    show: false,
+    frame: false,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    focusable: false,
+    hasShadow: false,
+    backgroundColor: '#000000',
+    title: 'Lumina Wallpaper Layer',
+    webPreferences: {
+      preload: PLAYER_PRELOAD,
+      contextIsolation: true,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+      spellcheck: false,
+    },
+  });
+  const entry = { win, wallpaperId, phys: display.phys, host: null, ready: false, state: { paused: false, muted: false } };
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  if (process.env.LUMINA_SNAPSHOT) win.webContents.on('console-message', (e, ...args) => console.log('[wall]', e.message ?? args[1]));
+  if (process.env.LUMINA_PASS_DEBUG) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript('window.__luminaPassDebug = true'));
+  if (process.env.LUMINA_WALL_JS) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript(process.env.LUMINA_WALL_JS));
+  win.webContents.once('did-finish-load', () => {
+    entry.host = desktop.attach(win, display.phys);
+    win.showInactive();
+    // Games and real apps always win the CPU over the wallpaper.
+    applyPriority(entry);
+    entry.ready = true;
+    entry.state = evaluateState(display.id, lastForeground);
+    sendConfig(entry);
+  });
+  win.loadFile(PLAYER_HTML);
+  return entry;
+}
+
+function applyPriority(entry) {
+  const pri = settings.get('priority') === 'normal' ? os.constants.priority.PRIORITY_NORMAL : os.constants.priority.PRIORITY_BELOW_NORMAL;
+  try { os.setPriority(entry.win.webContents.getOSProcessId(), pri); } catch { /* best effort */ }
+}
+
+function destroyWall(displayId) {
+  const entry = walls.get(displayId);
+  if (!entry) return;
+  walls.delete(displayId);
+  if (!entry.win.isDestroyed()) entry.win.destroy();
+}
+
+function syncWalls({ rebuild = false } = {}) {
+  const displays = displaysInfo();
+  const assignments = settings.get('assignments');
+  const live = new Set();
+  let removedAny = false;
+
+  for (const d of displays) {
+    const wid = assignments[d.id];
+    const item = wid && getItem(wid);
+    if (!item) {
+      if (walls.has(d.id)) { destroyWall(d.id); removedAny = true; }
+      continue;
+    }
+    live.add(d.id);
+    const entry = walls.get(d.id);
+    const moved = entry && JSON.stringify(entry.phys) !== JSON.stringify(d.phys);
+    if (entry && !rebuild && !moved) {
+      if (entry.wallpaperId !== wid) {
+        entry.wallpaperId = wid;
+        sendConfig(entry);
+      }
+      continue;
+    }
+    if (entry) destroyWall(d.id);
+    walls.set(d.id, createWall(d, wid));
+  }
+
+  for (const id of [...walls.keys()]) {
+    if (!live.has(id)) { destroyWall(id); removedAny = true; }
+  }
+  // Without our layer Windows keeps the last frame; repaint the user's static wallpaper.
+  if (removedAny) setTimeout(() => desktop.refreshStaticWallpaper(), 50);
+}
+
+let rebuildTimer = null;
+function scheduleRebuild() {
+  clearTimeout(rebuildTimer);
+  rebuildTimer = setTimeout(() => { syncWalls({ rebuild: true }); pushState(); }, 600);
+}
+
+// ---------------------------------------------------------------- auto pause / mute
+
+const LEVEL = { keep: 0, mute: 1, pause: 2 };
+let lastForeground = { kind: 'desktop' };
+
+function displayOfRect(rect, displays) {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  return displays.find((d) => cx >= d.phys.x && cx < d.phys.x + d.phys.width && cy >= d.phys.y && cy < d.phys.y + d.phys.height);
+}
+
+function evaluateState(displayId, fg, displays = displaysInfo()) {
+  const s = settings.data;
+  let level = 0;
+  if (fg.kind === 'app') {
+    level = Math.max(level, LEVEL[s.onFocused] || 0);
+    const d = displayOfRect(fg.rect, displays);
+    if (d && d.id === displayId) {
+      const r = fg.rect;
+      const covers = r.x <= d.phys.x && r.y <= d.phys.y && r.x + r.width >= d.phys.x + d.phys.width && r.y + r.height >= d.phys.y + d.phys.height;
+      if (covers) level = Math.max(level, LEVEL[s.onFullscreen] || 0);
+      else if (fg.maximized) level = Math.max(level, LEVEL[s.onMaximized] || 0);
+    }
+  }
+  if (powerMonitor.isOnBatteryPower()) level = Math.max(level, LEVEL[s.onBattery] || 0);
+  return { paused: s.paused || level >= 2, muted: s.muted || level >= 1, auto: level > 0 };
+}
+
+function ownHwnds() {
+  return mainWin && !mainWin.isDestroyed() ? [desktop.hwndOf(mainWin)] : [];
+}
+
+function monitorTick() {
+  if (!walls.size) return;
+  const s = settings.data;
+  const watching = s.onFocused !== 'keep' || s.onMaximized !== 'keep' || s.onFullscreen !== 'keep';
+  // Explorer restarted (or the desktop host vanished): rebuild the layer.
+  for (const entry of walls.values()) {
+    if (entry.ready && !desktop.hostAlive(entry.host)) { syncWalls({ rebuild: true }); return; }
+  }
+  if (!watching) lastForeground = { kind: 'desktop' };
+  else {
+    try { lastForeground = desktop.foregroundInfo(ownHwnds()); } catch { lastForeground = { kind: 'desktop' }; }
+  }
+  const displays = displaysInfo();
+  for (const [id, entry] of walls) {
+    if (!entry.ready) continue;
+    const next = evaluateState(id, lastForeground, displays);
+    if (next.paused !== entry.state.paused || next.muted !== entry.state.muted) {
+      entry.state = next;
+      entry.win.webContents.send('player:state', next);
+    }
+  }
+}
+
+function forceStateRefresh() {
+  for (const entry of walls.values()) entry.state = { paused: null, muted: null };
+  monitorTick();
+}
+
+// ---------------------------------------------------------------- previews
+
+const previewQueue = [];
+let previewBusy = false;
+
+function queuePreview(id) {
+  if (!previewQueue.includes(id)) previewQueue.push(id);
+  runPreviewQueue();
+}
+
+async function runPreviewQueue() {
+  if (previewBusy) return;
+  previewBusy = true;
+  while (previewQueue.length) {
+    const id = previewQueue.shift();
+    const item = library.get(id);
+    if (!item) continue;
+    try {
+      await makePreview(item);
+      library.refreshPreview(id);
+      pushState();
+    } catch (err) {
+      console.warn('preview failed', id, err.message);
+    }
+  }
+  previewBusy = false;
+}
+
+async function makePreview(item) {
+  const out = path.join(library.dirOf(item.id), 'preview.jpg');
+  if (item.type === 'image') {
+    const img = nativeImage.createFromPath(item.filePath);
+    if (!img.isEmpty()) {
+      fs.writeFileSync(out, img.resize({ width: 640, quality: 'good' }).toJPEG(85));
+      return;
+    }
+  }
+  const win = new BrowserWindow({
+    width: 1280, height: 720, show: false, frame: false, skipTaskbar: true,
+    webPreferences: { preload: PLAYER_PRELOAD, offscreen: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' },
+  });
+  try {
+    win.webContents.setAudioMuted(true);
+    await win.loadFile(PLAYER_HTML);
+    const ready = new Promise((resolve) => {
+      const onReady = (e) => { if (e.sender === win.webContents) { ipcMain.removeListener('player:ready', onReady); resolve(); } };
+      ipcMain.on('player:ready', onReady);
+      setTimeout(() => { ipcMain.removeListener('player:ready', onReady); resolve(); }, 8000);
+    });
+    win.webContents.send('player:config', {
+      id: item.id, type: item.type, url: fileUrl(item.filePath), preview: true,
+      props: { ...settings.propsFor(item.id), fit: 'cover', muted: true }, masterVolume: 0, state: { paused: false, muted: true },
+    });
+    await ready;
+    const img = await win.webContents.capturePage();
+    if (img.isEmpty()) throw new Error('captura vazia');
+    fs.writeFileSync(out, img.resize({ width: 640, quality: 'good' }).toJPEG(85));
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+  }
+}
+
+// ---------------------------------------------------------------- import
+
+function importPaths(paths) {
+  const imported = [];
+  const errors = [];
+  for (const p of paths) {
+    try {
+      const st = fs.statSync(p);
+      const item = st.isDirectory() ? library.importFolder(p) : library.importFile(p);
+      imported.push(item.id);
+      queuePreview(item.id);
+    } catch (err) {
+      errors.push(`${path.basename(p)}: ${err.message}`);
+    }
+  }
+  pushState();
+  return { imported, errors };
+}
+
+function installSamples() {
+  const dir = path.join(ROOT, 'samples');
+  if (settings.get('samplesInstalled') || !fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    try { library.installSample(path.join(dir, name)); } catch (err) { console.warn('sample', name, err.message); }
+  }
+  settings.set({ samplesInstalled: true });
+}
+
+// ---------------------------------------------------------------- main UI window
+
+function createMainWindow({ show = true } = {}) {
+  mainWin = new BrowserWindow({
+    width: 1360,
+    height: 840,
+    minWidth: 980,
+    minHeight: 620,
+    show: false,
+    frame: false,
+    backgroundColor: '#101216',
+    title: 'Lumina Wallpaper',
+    icon: path.join(ASSETS, 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      autoplayPolicy: 'no-user-gesture-required',
+      spellcheck: false,
+    },
+  });
+  mainWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWin.webContents.on('will-navigate', (e) => e.preventDefault());
+  mainWin.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  mainWin.once('ready-to-show', () => { if (show) mainWin.show(); });
+  // Closing the UI destroys it completely (its renderer is the heaviest process);
+  // the wallpapers and the tray keep running, and the UI is rebuilt on demand.
+  mainWin.on('closed', () => { mainWin = null; });
+  const send = (ch, v) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(ch, v); };
+  mainWin.on('maximize', () => send('window:maximized', true));
+  mainWin.on('unmaximize', () => send('window:maximized', false));
+  // The UI preview stops while the window is minimized.
+  mainWin.on('minimize', () => send('window:visible', false));
+  mainWin.on('restore', () => send('window:visible', true));
+}
+
+function showMain() {
+  if (!mainWin || mainWin.isDestroyed()) { createMainWindow(); return; }
+  if (mainWin.isMinimized()) mainWin.restore();
+  mainWin.show();
+  mainWin.focus();
+}
+
+// ---------------------------------------------------------------- tray
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const s = settings.data;
+  const items = allItems();
+  const menu = Menu.buildFromTemplate([
+    { label: tr('tray.open'), click: showMain },
+    { type: 'separator' },
+    { label: s.paused ? tr('tray.resume') : tr('tray.pause'), click: () => setGlobal({ paused: !s.paused }) },
+    { label: s.muted ? tr('tray.unmute') : tr('tray.mute'), click: () => setGlobal({ muted: !s.muted }) },
+    {
+      label: tr('tray.random'),
+      enabled: items.length > 0,
+      click: () => {
+        const pick = items[Math.floor(Math.random() * items.length)];
+        applyWallpaper(pick.id, 'all');
+      },
+    },
+    { label: tr('tray.clear'), enabled: walls.size > 0, click: () => clearWallpaper('all') },
+    { type: 'separator' },
+    { label: tr('tray.quit'), click: () => { quitting = true; app.quit(); } },
+  ]);
+  tray.setContextMenu(menu);
+  tray.setToolTip(s.paused ? 'Lumina Wallpaper (' + tr('tray.paused') + ')' : 'Lumina Wallpaper');
+}
+
+function createTray() {
+  tray = new Tray(nativeImage.createFromPath(path.join(ASSETS, 'tray.png')));
+  tray.on('click', showMain);
+  tray.on('double-click', showMain);
+  updateTrayMenu();
+}
+
+// ---------------------------------------------------------------- actions
+
+function targetIds(target) {
+  return target === 'all' ? displaysInfo().map((d) => d.id) : [String(target)];
+}
+
+function applyWallpaper(id, target) {
+  if (!getItem(id)) throw new Error('Wallpaper não encontrado');
+  const assignments = { ...settings.get('assignments') };
+  for (const d of targetIds(target)) assignments[d] = id;
+  settings.set({ assignments });
+  syncWalls();
+  pushState();
+  scheduleWindowsSync();
+}
+
+/** Keeps the regular Windows wallpaper in sync with the live one (optional, off by default). */
+function scheduleWindowsSync(delay) {
+  if (!winSync || !settings.get('replaceWindowsWallpaper')) return;
+  const primary = displaysInfo().find((d) => d.primary) || displaysInfo()[0];
+  if (!primary || !walls.get(primary.id)) return;
+  winSync.schedule(() => { const e = walls.get(primary.id); return e && e.win; }, delay);
+}
+
+function clearWallpaper(target) {
+  const assignments = { ...settings.get('assignments') };
+  for (const d of targetIds(target)) delete assignments[d];
+  settings.set({ assignments });
+  syncWalls();
+  pushState();
+}
+
+function setGlobal(patch) {
+  settings.set(patch);
+  if ('startWithWindows' in patch) {
+    const args = app.isPackaged ? ['--hidden'] : [ROOT, '--hidden'];
+    app.setLoginItemSettings({ openAtLogin: !!patch.startWithWindows, path: process.execPath, args });
+  }
+  if (['masterVolume', 'fps', 'quality', 'adaptive', 'renderScale'].some((k) => k in patch)) for (const e of walls.values()) sendConfig(e);
+  if ('weEnabled' in patch) syncWalls();
+  if ('priority' in patch) for (const e of walls.values()) if (e.ready) applyPriority(e);
+  if ('replaceWindowsWallpaper' in patch && winSync) {
+    if (patch.replaceWindowsWallpaper) { winSync.enable(); scheduleWindowsSync(500); } else winSync.restore();
+  }
+  if ('language' in patch) updateTrayMenu();
+  forceStateRefresh();
+  pushState();
+}
+
+// ---------------------------------------------------------------- Wallpaper Engine + security
+
+function rescanWe() {
+  if (!we) return;
+  try { we.scan(settings.get('weExtraDirs') || []); } catch (err) { console.warn('WE scan', err.message); }
+  syncWalls();
+  pushState();
+}
+
+function setupSecurity() {
+  const ses = session.defaultSession;
+  const isPlayer = (url) => {
+    try { return !!url && url.startsWith('file:') && decodeURIComponent(new URL(url).pathname).replace(/\\/g, '/').toLowerCase().endsWith('/src/player/player.html'); } catch { return false; }
+  };
+  // Third-party wallpapers get no camera, microphone, screen, location, notifications, etc.
+  // Only the Lumina player itself may capture system audio (for audio-reactive wallpapers).
+  const dbg = process.env.LUMINA_SNAPSHOT ? (...a) => console.log('[perm]', ...a) : () => {};
+  ses.setPermissionRequestHandler((_wc, permission, cb, details) => {
+    const ok = (permission === 'media' || permission === 'display-capture') && isPlayer(details.requestingUrl);
+    dbg('request', permission, details.requestingUrl, JSON.stringify(details.mediaTypes), ok);
+    cb(ok);
+  });
+  ses.setPermissionCheckHandler((_wc, permission, origin, details) => {
+    const ok = (permission === 'media' || permission === 'display-capture') && isPlayer((details && details.requestingUrl) || origin);
+    dbg('check', permission, origin, details && details.requestingUrl, ok);
+    return ok;
+  });
+  ses.setDisplayMediaRequestHandler((request, callback) => {
+    if (!isPlayer(request.frame && request.frame.url)) { callback({}); return; }
+    desktopCapturer.getSources({ types: ['screen'] })
+      .then((sources) => callback({ video: sources[0], audio: 'loopback' }))
+      .catch(() => callback({}));
+  });
+}
+
+// ---------------------------------------------------------------- IPC
+
+function handle(channel, fn) {
+  ipcMain.handle(channel, async (_e, ...args) => {
+    try {
+      return { ok: true, value: await fn(...args) };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+}
+
+function registerIpc() {
+  handle('state:get', () => buildState());
+  handle('wallpaper:apply', (id, target) => applyWallpaper(id, target));
+  handle('wallpaper:clear', (target) => clearWallpaper(target));
+  handle('wallpaper:props', (id, patch) => {
+    const props = settings.setProps(id, patch);
+    for (const e of walls.values()) if (e.wallpaperId === id) sendConfig(e);
+    pushState();
+    return props;
+  });
+  handle('wallpaper:update', (id, patch) => {
+    if (!library.get(id)) throw new Error('Wallpapers do Wallpaper Engine não podem ser editados aqui');
+    library.update(id, patch);
+    pushState();
+  });
+  handle('wallpaper:delete', (id) => {
+    if (!library.get(id)) throw new Error('Para remover um wallpaper do Wallpaper Engine, cancele a inscrição no Workshop');
+    const assignments = { ...settings.get('assignments') };
+    for (const [d, w] of Object.entries(assignments)) if (w === id) delete assignments[d];
+    const props = { ...settings.get('props') };
+    delete props[id];
+    settings.set({ assignments, props });
+    syncWalls();
+    // Give the wallpaper window a moment to release file handles before deleting.
+    setTimeout(() => { try { library.remove(id); } catch (err) { console.warn(err); } pushState(); }, 400);
+  });
+  handle('wallpaper:reveal', (id) => {
+    const weItem = !library.get(id) && we && we.get(id);
+    return shell.openPath(weItem ? weItem.dir : library.dirOf(id));
+  });
+  handle('wallpaper:regenPreview', (id) => { if (library.get(id)) queuePreview(id); });
+  handle('we:workshop', (workshopId) => {
+    const target = workshopId && /^\d+$/.test(String(workshopId))
+      ? `steam://url/CommunityFilePage/${workshopId}`
+      : 'steam://url/SteamWorkshopPage/431960';
+    return shell.openExternal(target);
+  });
+  handle('we:rescan', () => { rescanWe(); return we ? we.list().length : 0; });
+  handle('we:addFolder', async () => {
+    const res = await dialog.showOpenDialog(mainWin, { title: 'Pasta com wallpapers do Wallpaper Engine (ex.: workshop\\content\\431960)', properties: ['openDirectory'] });
+    if (res.canceled) return null;
+    const extra = [...new Set([...(settings.get('weExtraDirs') || []), res.filePaths[0]])];
+    settings.set({ weExtraDirs: extra });
+    rescanWe();
+    return extra;
+  });
+  handle('library:import', async (paths) => {
+    if (!paths || !paths.length) {
+      const res = await dialog.showOpenDialog(mainWin, {
+        title: 'Importar wallpapers',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          { name: 'Wallpapers', extensions: [...VIDEO_EXT, ...IMAGE_EXT, ...WEB_EXT].map((e) => e.slice(1)) },
+          { name: 'Vídeos', extensions: VIDEO_EXT.map((e) => e.slice(1)) },
+          { name: 'Imagens', extensions: IMAGE_EXT.map((e) => e.slice(1)) },
+          { name: 'Página web', extensions: WEB_EXT.map((e) => e.slice(1)) },
+        ],
+      });
+      if (res.canceled) return { imported: [], errors: [] };
+      paths = res.filePaths;
+    }
+    return importPaths(paths);
+  });
+  handle('library:importFolder', async () => {
+    const res = await dialog.showOpenDialog(mainWin, {
+      title: 'Escolha a pasta do wallpaper web (com index.html)',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled) return { imported: [], errors: [] };
+    return importPaths(res.filePaths);
+  });
+  handle('library:open', () => shell.openPath(library.root));
+  handle('settings:set', (patch) => setGlobal(patch));
+  handle('app:acceptTerms', () => { settings.set({ termsAccepted: TERMS_VERSION }); pushState(); });
+  handle('app:ok', () => mainWin?.close());
+  handle('we:migrationPreview', () => {
+    const cfg = features.readWeConfig(we && we.info.appDir);
+    if (!cfg) return null;
+    return { ...cfg, wallpapers: features.matchWeWallpapers(cfg.wallpapers, we ? we.list() : []) };
+  });
+  handle('we:migrate', ({ settings: takeSettings = true, wallpapers: takeWallpapers = true } = {}) => {
+    const cfg = features.readWeConfig(we && we.info.appDir);
+    if (!cfg) throw new Error(tr('err.weNotFound'));
+    if (takeSettings) setGlobal(cfg.patch);
+    let applied = 0;
+    if (takeWallpapers) {
+      const displays = displaysInfo();
+      for (const w of features.matchWeWallpapers(cfg.wallpapers, we.list())) {
+        const d = displays[w.monitor] || displays[0];
+        if (w.id && d) { applyWallpaper(w.id, d.id); applied++; }
+      }
+    }
+    return { settings: Object.keys(cfg.patch).length, wallpapers: applied };
+  });
+  handle('dialog:pickFile', async (kind) => {
+    const filters = kind === 'image'
+      ? [{ name: 'Image', extensions: IMAGE_EXT.map((e) => e.slice(1)) }]
+      : [{ name: 'Wallpaper', extensions: [...VIDEO_EXT, ...IMAGE_EXT, ...WEB_EXT].map((e) => e.slice(1)) }];
+    const res = await dialog.showOpenDialog(mainWin, { properties: [kind === 'folder' ? 'openDirectory' : 'openFile'], filters: kind === 'folder' ? undefined : filters });
+    if (res.canceled || !res.filePaths[0]) return null;
+    const p = res.filePaths[0];
+    const st = fs.statSync(p);
+    return { path: p, name: path.basename(p), url: fileUrl(p), size: st.isDirectory() ? 0 : st.size, dir: st.isDirectory() };
+  });
+  handle('library:create', (payload) => {
+    const item = library.create(payload || {});
+    if (!item.previewPath) queuePreview(item.id);
+    pushState();
+    return item.id;
+  });
+  handle('window:minimize', () => mainWin?.minimize());
+  handle('window:maximize', () => (mainWin?.isMaximized() ? mainWin.unmaximize() : mainWin?.maximize()));
+  handle('window:close', () => mainWin?.close());
+  handle('app:quit', () => { quitting = true; app.quit(); });
+
+  ipcMain.on('player:ready', () => {}); // handled per preview window
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+app.on('second-instance', showMain);
+
+app.whenReady().then(() => {
+  const userData = app.getPath('userData');
+  settings = new Settings(userData);
+  library = new Library(path.join(userData, 'library'));
+  installSamples();
+  library.scan();
+  setupSecurity();
+  we = new WallpaperEngineLibrary({ shimFile: path.join(__dirname, '..', 'player', 'we-shim.js'), onChange: () => rescanWe() });
+  try { we.scan(settings.get('weExtraDirs') || []); } catch (err) { console.warn('WE scan', err.message); }
+  protocol.handle('lumina-we', (req) => {
+    try {
+      const url = new URL(req.url);
+      const id = decodeURIComponent(url.pathname.split('/')[1] || '');
+      const item = we.get(id);
+      return we.handle(req, item ? weValues(item) : {});
+    } catch (err) {
+      return new Response(String(err.message), { status: 500 });
+    }
+  });
+
+  if (process.env.LUMINA_COMPILE_TEST) { devCompileTest(process.env.LUMINA_COMPILE_TEST); return; }
+  registerIpc();
+  createTray();
+  // Started hidden (e.g. with Windows): no UI process at all until the tray icon is clicked.
+  const hidden = process.argv.includes('--hidden');
+  if (!hidden || process.env.LUMINA_SNAPSHOT) createMainWindow({ show: !hidden });
+  syncWalls();
+
+  for (const item of library.list()) if (!item.previewPath) queuePreview(item.id);
+
+  screen.on('display-added', scheduleRebuild);
+  screen.on('display-removed', scheduleRebuild);
+  screen.on('display-metrics-changed', scheduleRebuild);
+  setInterval(monitorTick, 750);
+  features.startPointerFeed({ getWalls: () => walls, isPaused: () => settings.get('paused') });
+  winSync = new features.WindowsWallpaperSync({ dir: path.join(app.getPath('userData'), 'desktop'), settings });
+  if (settings.get('replaceWindowsWallpaper')) scheduleWindowsSync(5000);
+  powerMonitor.on('on-battery', forceStateRefresh);
+  powerMonitor.on('on-ac', forceStateRefresh);
+
+  if (process.env.LUMINA_SNAPSHOT) devSnapshot(process.env.LUMINA_SNAPSHOT);
+});
+
+// Dev/testing: compiles every built-in WE effect shader in every combo variation (one option changed
+// at a time, plus all-on), independent of which wallpapers the user happens to have.
+async function devComboTest(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const assets = we.info.assets;
+  const shaders = new Set();
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { if (e.name !== 'preview') walk(p); } else if (e.name.endsWith('.json') && p.includes(`${path.sep}materials${path.sep}`)) {
+        try { for (const ps of JSON.parse(fs.readFileSync(p, 'utf8').replace(/^﻿/, '').replace(/^\s*\/\/.*$/gm, '')).passes || []) if (ps.shader) shaders.add(ps.shader); } catch { /* not a material */ }
+      }
+    }
+  };
+  walk(path.join(assets, 'effects'));
+  const base = we.list().find((i) => i.type === 'scene');
+  const win = new BrowserWindow({ show: false, webPreferences: { preload: PLAYER_PRELOAD, backgroundThrottling: false } });
+  await win.loadFile(PLAYER_HTML);
+  const list = [...shaders];
+  const t0 = Date.now();
+  const r = await win.webContents.executeJavaScript(`(async () => {
+    const c = document.createElement('canvas'); c.style.cssText = 'position:fixed;width:64px;height:64px'; document.body.appendChild(c);
+    const sc = new WeScene(c, ${JSON.stringify(`lumina-we://w/${base.id}/vfs/`)}, { compileOnly: true });
+    sc.initGl();
+    const out = [];
+    for (const sh of ${JSON.stringify(list)}) {
+      const ann = await sc.annotationsFor(sh);
+      const variants = [{ ...ann.combos }];
+      const texCombos = Object.values(ann.uniforms).map((u) => u.combo).filter(Boolean);
+      for (const k of texCombos) variants.push({ ...ann.combos, [k]: 1 });
+      for (const [k, opts] of Object.entries(ann.comboOptions)) for (const v of opts) variants.push({ ...ann.combos, [k]: v });
+      for (const k of Object.keys(ann.combos)) if (!ann.comboOptions[k]) variants.push({ ...ann.combos, [k]: 1 });
+      const allOn = { ...ann.combos }; for (const k of Object.keys(ann.combos)) allOn[k] = (ann.comboOptions[k] || [1]).slice(-1)[0]; for (const k of texCombos) allOn[k] = 1;
+      variants.push(allOn);
+      const seen = new Set();
+      for (const v of variants) {
+        const key = JSON.stringify(v);
+        if (seen.has(key)) continue; seen.add(key);
+        try { await sc.effectProgram(sh, v); out.push({ sh, v, ok: true }); } catch (e) { out.push({ sh, v, ok: false, error: String(e.message).slice(0, 400) }); }
+      }
+    }
+    return out;
+  })()`);
+  fs.writeFileSync(path.join(dir, 'combos.json'), JSON.stringify(r, null, 1));
+  const fails = r.filter((x) => !x.ok);
+  console.log('COMBOS shaders', list.length, 'variants', r.length, 'ok', r.length - fails.length, 'failed', fails.length, 'ms', Date.now() - t0);
+  for (const f of fails.slice(0, 40)) console.log('FAIL', f.sh, JSON.stringify(f.v), '::', f.error.slice(0, 220));
+  quitting = true;
+  app.quit();
+}
+
+// Dev/testing: compiles every effect of every WE scene (plus WE's own effect demos) without rendering.
+async function devCompileTest(dir) {
+  if (process.env.LUMINA_COMBOS) return devComboTest(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  const assets = we.info.assets;
+  const demos = [];
+  if (assets && process.env.LUMINA_DEMOS !== '0') {
+    for (const n of fs.readdirSync(path.join(assets, 'effects'))) {
+      const d = path.join(assets, 'effects', n, 'preview');
+      if (fs.existsSync(path.join(d, 'project.json'))) demos.push(d);
+    }
+  }
+  we.scan([...(settings.get('weExtraDirs') || []), ...demos]);
+  let scenes = we.list().filter((i) => i.type === 'scene');
+  if (process.env.LUMINA_ONLY) scenes = scenes.filter((i) => process.env.LUMINA_ONLY.split(',').includes(i.id));
+  const win = new BrowserWindow({ show: false, webPreferences: { preload: PLAYER_PRELOAD, backgroundThrottling: false } });
+  await win.loadFile(PLAYER_HTML);
+  const results = [];
+  const t0 = Date.now();
+  for (const it of scenes) {
+    const base = JSON.stringify(`lumina-we://w/${it.id}/vfs/`);
+    const r = await win.webContents.executeJavaScript(`(async () => {
+      const c = document.createElement('canvas');
+      c.style.cssText = 'position:fixed;width:64px;height:64px';
+      document.body.appendChild(c);
+      const sc = new WeScene(c, ${base}, { compileOnly: true });
+      let out;
+      try { const st = await sc.load(); out = { ok: true, ...st }; }
+      catch (e) { out = { ok: false, error: e.message, failures: sc.stats.failures, compiled: sc.stats.compiled }; }
+      sc.destroy(); c.remove();
+      return out;
+    })()`);
+    results.push({ id: it.id, title: it.title, ...r });
+  }
+  fs.writeFileSync(path.join(dir, 'compile.json'), JSON.stringify(results, null, 1));
+  const fails = results.flatMap((r) => (r.failures || []).map((x) => ({ id: r.id, ...x })));
+  console.log('COMPILE scenes', results.length, 'ok', results.filter((r) => r.ok).length, 'effects', results.reduce((a, r) => a + (r.effects || 0), 0), 'failed', fails.length, 'programs', results.reduce((a, r) => a + (r.compiled || []).length, 0), 'ms', Date.now() - t0);
+  quitting = true;
+  app.quit();
+}
+
+// Dev/testing: renders every Wallpaper Engine scene once and reports what worked.
+async function devSceneSurvey(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const display = displaysInfo()[0];
+  if (process.env.LUMINA_DEMOS_ONLY) {
+    const demos = fs.readdirSync(path.join(we.info.assets, 'effects')).map((n) => path.join(we.info.assets, 'effects', n, 'preview')).filter((d) => fs.existsSync(path.join(d, 'project.json')));
+    we.scan(demos);
+  }
+  let scenes = we.list().filter((i) => i.type === 'scene' || (process.env.LUMINA_SURVEY_WEB && i.type === 'web'));
+  if (process.env.LUMINA_DEMOS_ONLY) scenes = scenes.filter((i) => i.id.endsWith('_preview'));
+  if (process.env.LUMINA_ONLY) scenes = scenes.filter((i) => process.env.LUMINA_ONLY.split(',').includes(i.id));
+  const report = [];
+  const logs = [];
+  await wait(3000);
+  for (const item of scenes) {
+    applyWallpaper(item.id, display.id);
+    await wait(300);
+    const entry = walls.get(display.id);
+    const onLog = (e, ...args) => logs.push(`${item.id} ${e.message ?? args[1]}`);
+    entry.win.webContents.on('console-message', onLog);
+    let res = null;
+    if (item.type === 'web') res = { ok: true, stats: { layers: 0, effects: 0, effectsSkipped: 0, skipped: [] } };
+    for (let i = 0; i < 40 && !res; i++) {
+      await wait(250);
+      res = await entry.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); if (!c) return null; if (c.dataset.stats) return { ok: true, stats: JSON.parse(c.dataset.stats) }; if (c.dataset.fallback !== undefined) return { ok: false, error: c.dataset.fallback }; return null; })()`);
+    }
+    await wait(Number(process.env.LUMINA_SURVEY_WAIT || 1200));
+    const img = await entry.win.webContents.capturePage();
+    fs.writeFileSync(path.join(dir, `${item.id}.jpg`), img.resize({ width: 480 }).toJPEG(80));
+    entry.win.webContents.removeListener('console-message', onLog);
+    // Image sanity: share of near-black pixels, mean brightness and colour spread.
+    const small = img.resize({ width: 96 });
+    const px = small.toBitmap();
+    let black = 0; let sum = 0; let sq = 0; const n = px.length / 4;
+    for (let k = 0; k < px.length; k += 4) { const l = (px[k] + px[k + 1] + px[k + 2]) / 3; if (l < 6) black++; sum += l; sq += l * l; }
+    const mean = sum / n;
+    const pix = { black: +(black / n).toFixed(3), mean: +mean.toFixed(1), spread: +Math.sqrt(Math.max(0, sq / n - mean * mean)).toFixed(1) };
+    report.push({ id: item.id, title: item.title, pix, ...(res || { ok: false, error: 'timeout' }) });
+    console.log('SCENE', item.id, JSON.stringify(res));
+  }
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify(report, null, 1));
+  fs.writeFileSync(path.join(dir, 'logs.txt'), logs.join('\n'));
+  quitting = true;
+  app.quit();
+}
+
+// Dev/testing: saves PNGs of the UI and of each wallpaper layer, then quits.
+async function devSnapshot(dir) {
+  if (process.env.LUMINA_SURVEY) return devSceneSurvey(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  await new Promise((r) => setTimeout(r, Number(process.env.LUMINA_SNAPSHOT_DELAY || 6000)));
+  if (process.env.LUMINA_SNAPSHOT_JS) {
+    try { console.log('js result', await mainWin.webContents.executeJavaScript(process.env.LUMINA_SNAPSHOT_JS)); } catch (err) { console.log('js error', err.message); }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (process.env.LUMINA_SNAPSHOT_CLOSEUI && mainWin) { mainWin.close(); await new Promise((r) => setTimeout(r, 3000)); }
+  if (mainWin) {
+    const ui = await mainWin.webContents.capturePage();
+    fs.writeFileSync(path.join(dir, 'ui.png'), ui.toPNG());
+  }
+  for (const [id, entry] of walls) {
+    const inner = await entry.win.webContents.executeJavaScript(`(async () => {
+      const f = document.querySelector('iframe');
+      let fps = null;
+      if (f) try { const w = f.contentWindow; let c = 0; let on = true; (function k() { c++; if (on) w.requestAnimationFrame(k); })(); await new Promise((r) => setTimeout(r, 2000)); on = false; fps = c / 2; } catch { fps = "cross-origin"; }
+      return [innerWidth, innerHeight, devicePixelRatio, fps];
+    })()`);
+    console.log('WALL', id, 'target', JSON.stringify(entry.phys), 'drawn', JSON.stringify(desktop.metrics(entry.win, entry.host)), 'viewport+fps', JSON.stringify(inner));
+    if (process.env.LUMINA_SNAPSHOT_FRAMEJS) {
+      for (const fr of entry.win.webContents.mainFrame.framesInSubtree) {
+        if (!fr.url.startsWith('lumina-we:')) continue;
+        try { console.log('FRAME', fr.url, JSON.stringify(await fr.executeJavaScript(process.env.LUMINA_SNAPSHOT_FRAMEJS))); } catch (err) { console.log('FRAME error', err.message); }
+      }
+    }
+    const img = await entry.win.webContents.capturePage();
+    fs.writeFileSync(path.join(dir, `wall-${id}.png`), img.resize({ width: 960 }).toPNG());
+  }
+  app.getAppMetrics(); // prime CPU counters
+  await new Promise((r) => setTimeout(r, 3000));
+  let total = 0;
+  for (const m of app.getAppMetrics()) {
+    total += m.memory.workingSetSize;
+    console.log('PROC', m.type.padEnd(8), (m.serviceName || m.name || '').padEnd(24), 'private', ((m.memory.privateBytes || 0) / 1024).toFixed(0) + 'MB', `${(m.memory.workingSetSize / 1024).toFixed(0)} MB`, `cpu ${m.cpu.percentCPUUsage.toFixed(1)}%`);
+  }
+  console.log('TOTAL', `${(total / 1024).toFixed(0)} MB`);
+  console.log('SNAPSHOT', JSON.stringify({ displays: displaysInfo().map((d) => d.id), walls: [...walls.keys()], items: allItems().length }));
+  quitting = true;
+  app.quit();
+}
+
+app.on('window-all-closed', () => { /* keep running in the tray */ });
+
+app.on('before-quit', () => {
+  quitting = true;
+  settings?.flush();
+  const had = walls.size > 0;
+  for (const id of [...walls.keys()]) destroyWall(id);
+  if (had && !settings?.get('replaceWindowsWallpaper')) desktop.refreshStaticWallpaper();
+});
