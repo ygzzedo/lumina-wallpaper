@@ -794,6 +794,13 @@ app.whenReady().then(() => {
   mediaFeed = new features.MediaFeed({ getWalls: () => walls });
   // The player saw its frames stop while it should be playing (e.g. after the display slept):
   // rebuild the layer, but only while someone is at the PC.
+  // A GPU process crash (driver reset, video memory exhausted) can leave videos frozen or black even
+  // after Chromium restarts the GPU process: rebuild the layers.
+  app.on('child-process-gone', (_e, d) => {
+    if (d.type !== 'GPU' || d.reason === 'clean-exit' || quitting) return;
+    console.warn('GPU process gone:', d.reason, d.exitCode);
+    recoverWalls('gpu process gone');
+  });
   ipcMain.on('player:stalled', (e) => {
     if (!walls.size || ![...walls.values()].some((w) => w.win && !w.win.isDestroyed() && w.win.webContents === e.sender)) return;
     if (powerMonitor.getSystemIdleState(60) !== 'active') return;
@@ -809,6 +816,7 @@ app.whenReady().then(() => {
   powerMonitor.on('on-ac', forceStateRefresh);
 
   if (process.env.LUMINA_SNAPSHOT) devSnapshot(process.env.LUMINA_SNAPSHOT);
+  if (process.env.LUMINA_SEQUENCE) devSequence(process.env.LUMINA_SEQUENCE);
 });
 
 // Dev/testing: compiles every built-in WE effect shader in every combo variation (one option changed
@@ -1000,6 +1008,46 @@ async function devSceneSurvey(dir) {
   fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify(report, null, 1));
   fs.writeFileSync(path.join(dir, 'logs.txt'), logs.join('\n'));
   settings.set({ assignments: savedAssignments });
+  quitting = true;
+  app.quit();
+}
+
+// Dev/testing: LUMINA_SEQUENCE="we-1:12,we-2:20,..." switches wallpapers like a user would (id:seconds)
+// and logs once a second whether the picture really moves (scene frames, video time), plus GPU crashes.
+async function devSequence(spec) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const display = displaysInfo()[0];
+  const saved = settings.get('assignments');
+  const t0 = Date.now();
+  const log = (...a) => console.log('SEQ', ((Date.now() - t0) / 1000).toFixed(1), ...a);
+  app.on('child-process-gone', (_e, d) => log('CHILD-GONE', d.type, d.reason, d.exitCode));
+  await wait(4000);
+  for (const step of spec.split(',')) {
+    const [id, secs] = step.split(':');
+    const ta = Date.now();
+    applyWallpaper(id, display.id);
+    log('APPLY', id);
+    // Time until the new wallpaper is live (scene rendered, video playing, page loaded).
+    for (let k = 0; k < 150; k++) {
+      await wait(100);
+      const e = walls.get(display.id);
+      const live = e && !e.win.isDestroyed() && await e.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); if (!c) return false; if (c.__scene) return !!c.dataset.stats; if (c.tagName === 'VIDEO') return c.readyState >= 3 && !c.paused; if (c.tagName === 'IFRAME') return true; return !!c.dataset.fallback; })()`).catch(() => false);
+      if (live) { log('LIVE', id, Date.now() - ta, 'ms'); break; }
+    }
+    let prev = null;
+    for (let s = 0; s < Number(secs || 10); s++) {
+      await wait(1000);
+      const entry = walls.get(display.id);
+      if (!entry || entry.win.isDestroyed()) { log('NO-WALL'); continue; }
+      const st = await entry.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); const sc = c && c.__scene; const v = c && c.tagName === 'VIDEO' ? c : null;
+        return { tag: c && c.tagName, layers: document.querySelectorAll('#stage .layer').length, fallback: c && c.dataset.fallback, f: sc ? sc.frameNo : null, dyn: sc ? +(sc.dynScale ?? 1).toFixed(2) : null, rs: sc ? sc.opts.renderScale : null, cost: sc && sc.costAvg != null ? +sc.costAvg.toFixed(1) : null, gpu: sc && sc.gpuAvg != null ? +sc.gpuAvg.toFixed(1) : null, paused: sc ? sc.paused : v ? v.paused : null,
+          vt: v ? +v.currentTime.toFixed(2) : null, vf: v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : null, ready: v ? v.readyState : null }; })()`).catch((err) => ({ err: err.message }));
+      const d = prev ? { df: st.f != null && prev.f != null ? st.f - prev.f : null, dvt: st.vt != null && prev.vt != null ? +(st.vt - prev.vt).toFixed(2) : null, dvf: st.vf != null && prev.vf != null ? st.vf - prev.vf : null } : {};
+      log('STATE', id, `t+${((Date.now() - ta) / 1000).toFixed(0)}`, JSON.stringify({ ...st, ...d }));
+      prev = st;
+    }
+  }
+  settings.set({ assignments: saved });
   quitting = true;
   app.quit();
 }

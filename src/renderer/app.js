@@ -161,13 +161,42 @@ function applySide() {
 
 function renderRail() {
   const we = S.we || {};
-  $('#rail').innerHTML = NAV.map(([id, ico], idx) => {
+  const oldInd = $('#rail .nav-ind');
+  const from = oldInd ? oldInd.style.transform : '';
+  const changed = ui.railPage !== undefined && ui.railPage !== ui.page;
+  ui.railPage = ui.page;
+  $('#rail').innerHTML = '<span class="nav-ind" aria-hidden="true"></span>' + NAV.map(([id, ico], idx) => {
     if (id === 'sec') return idx ? '<div class="nav-sec" role="separator"></div>' : '';
     const n = id === 'library' ? S.items.length : id === 'workshop' && we.found ? we.count : 0;
     const count = n ? `<span class="count">${n}</span>` : '';
-    return `<button class="nav-item ${ui.page === id ? 'on' : ''}" data-nav="${id}" title="${esc(t('nav.' + id))}">${icon(ico)}<span class="txt">${esc(t('nav.' + id))}</span>${count}</button>`;
+    return `<button class="nav-item ${ui.page === id ? 'on' : ''}${ui.page === id && changed ? ' just' : ''}" data-nav="${id}" title="${esc(t('nav.' + id))}">${icon(ico)}<span class="txt">${esc(t('nav.' + id))}</span>${count}</button>`;
   }).join('');
+  placeNavInd(from);
 }
+
+// Moves the active pill to the selected item; from = its previous position, to glide from there.
+function placeNavInd(from) {
+  const ind = $('#rail .nav-ind');
+  const on = $('#rail .nav-item.on');
+  if (!ind) return;
+  if (!on) { ind.style.opacity = '0'; return; }
+  const to = `translate(${on.offsetLeft}px, ${on.offsetTop}px)`;
+  ind.style.width = on.offsetWidth + 'px';
+  ind.style.height = on.offsetHeight + 'px';
+  if (from && from !== to) {
+    ind.style.transition = 'none';
+    ind.style.transform = from;
+    void ind.offsetWidth;
+    ind.style.transition = '';
+    ind.classList.add('moving');
+    setTimeout(() => ind.classList.remove('moving'), 460);
+  }
+  ind.style.transform = to;
+  ind.style.opacity = '1';
+}
+
+// The rail changes size when the sidebar collapses or the window resizes: keep the pill on its item.
+if (window.ResizeObserver) new ResizeObserver(() => placeNavInd()).observe(document.getElementById('rail'));
 
 function renderHeader() {
   const [tk, sk] = PAGE_HEAD[ui.page] || PAGE_HEAD.library;

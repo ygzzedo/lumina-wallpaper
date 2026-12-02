@@ -209,6 +209,9 @@
       if (!gl) throw new Error('WebGL2 indisponível');
       this.gl = gl;
       this.s3tc = gl.getExtension('WEBGL_compressed_texture_s3tc');
+      // GPU time per frame (adaptive quality): heavy scenes are GPU-bound while the CPU side stays cheap.
+      this.tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      this.tqPending = [];
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -336,10 +339,10 @@
       return { tex, w: allocW, h: allocH, tw: allocW, th: allocH, iw: w, ih: h, uvW: w / allocW, uvH: h / allocH };
     }
 
-    // Textures load at full size, like WE: effects run at texture resolution and the GPU's mipmaps
-    // make the best downscale. Only images more than twice the screen's size are reduced, and never
-    // below twice the screen (pre-shrinking a 4K scene for a 1080p screen visibly softened it).
-    get decodeScale() { return Math.min(1, 2 * (this.texScale || 1)); }
+    // Textures load near full size, like WE (effect buffers follow the on-screen size), and the GPU's mipmaps
+    // make the best downscale. Images are kept at up to 1.5x their on-screen size (pre-shrinking to
+    // exactly screen size softened them; full 4K textures exhaust shared video memory on integrated GPUs).
+    get decodeScale() { return Math.min(1, 1.5 * (this.texScale || 1)); }
 
     async decodeImage(data, origW, origH) {
       const s = this.decodeScale;
@@ -1457,7 +1460,9 @@
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       // Internal render scale: user quality preset x adaptive scale (heavy scenes drop resolution
       // before they drop frames; the final blit upscales smoothly).
-      const rs = Math.max(0.35, Math.min(1, (this.opts.renderScale ?? 1) * (this.dynScale ?? 1)));
+      // The adaptive factor shrinks effect buffers first; the final picture only drops below full
+      // resolution when effects alone are not enough (dynScale under 0.75).
+      const rs = Math.max(0.35, Math.min(1, (this.opts.renderScale ?? 1) * Math.min(1, (this.dynScale ?? 1) / 0.75)));
       const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr * rs));
       const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr * rs));
       if (this.canvas.width === w && this.canvas.height === h && this.sceneFbo) return;
@@ -1467,6 +1472,9 @@
       this.freeFbo(this.sceneCopy);
       this.sceneFbo = this.fbo(w, h, !!this.is3D);
       this.sceneCopy = this.needsSceneCopy ? this.fbo(w, h) : null;
+      // Screen-sized buffers report their real size to shaders (only scaled effect buffers do not).
+      this.sceneFbo.fixed = true;
+      if (this.sceneCopy) this.sceneCopy.fixed = true;
       // Cover-fit the scene into the screen (like WE's default).
       const s = Math.max(w / this.sceneW, h / this.sceneH);
       this.view = { s, w, h, cx: this.sceneW / 2, cy: this.sceneH / 2 };
@@ -2033,8 +2041,12 @@
         const generated = srcTex === this.whiteTex || srcTex === this.blackTex || (l.tex.iw || l.tex.w) <= 2;
         const texW = srcTex === this.sceneCopy ? sw : generated ? Math.abs(l.size[0] * l.scale[0]) : (l.tex.iw || l.tex.w);
         const texH = srcTex === this.sceneCopy ? sh : generated ? Math.abs(l.size[1] * l.scale[1]) : (l.tex.ih || l.tex.h);
-        const w = Math.min(4096, Math.max(8, Math.round(texW)));
-        const h = Math.min(4096, Math.max(8, Math.round(texH)));
+        const onScreen = srcTex === this.sceneCopy ? 1 : Math.min(1, Math.max(sw / Math.max(1, texW), sh / Math.max(1, texH), 0.25));
+        const k = Math.max(0.2, onScreen * Math.min(1, this.dynScale ?? 1));
+        const w = Math.min(4096, Math.max(8, Math.round(texW * k)));
+        const h = Math.min(4096, Math.max(8, Math.round(texH * k)));
+        // Logical (texture) size the effect shaders are written for.
+        this.fxScale = w / Math.max(1, Math.min(4096, Math.round(texW)));
         // Layers are drawn one at a time, so they share pooled work buffers.
         this.borrowed = [];
         const fa = this.acquire(w, h);
@@ -2139,6 +2151,7 @@
       if (spec.width > 0 && spec.height > 0) {
         if (!spec.own) {
           spec.own = this.fbo(spec.width, spec.height);
+          spec.own.fixed = true;
           if (spec.repeat) {
             const gl = this.gl;
             gl.bindTexture(gl.TEXTURE_2D, spec.own.tex);
@@ -2210,14 +2223,14 @@
         let v;
         const m = /^g_Texture(\d)(Resolution|MipMapInfo|Rotation|Translation)?$/.exec(name);
         if (m && !m[2]) { gl.uniform1i(loc, Number(m[1])); continue; }
-        if (m && m[2] === 'Resolution') { const t = resolved[Number(m[1])] || cur; v = [t.tw || t.w, t.th || t.h, t.iw || t.w, t.ih || t.h]; }
+        if (m && m[2] === 'Resolution') { const t = resolved[Number(m[1])] || cur; const ls = t.fb && !t.fixed ? 1 / (this.fxScale || 1) : 1; v = [(t.tw || t.w) * (t.tw ? 1 : ls), (t.th || t.h) * (t.th ? 1 : ls), (t.iw || t.w) * (t.iw ? 1 : ls), (t.ih || t.h) * (t.ih ? 1 : ls)]; }
         else if (m && m[2] === 'Rotation') v = [1, 0, 0, 1];
         else if (m && m[2] === 'Translation') v = [0, 0];
         else if (m && m[2] === 'MipMapInfo') v = [0];
         else if (name === 'g_Time') v = [time];
         else if (name === 'g_Daytime') v = [(d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400];
-        else if (name === 'g_TexelSize') v = [1 / out.w, 1 / out.h];
-        else if (name === 'g_TexelSizeHalf') v = [0.5 / out.w, 0.5 / out.h];
+        else if (name === 'g_TexelSize') { const ls = out.fixed ? 1 : this.fxScale || 1; v = [ls / out.w, ls / out.h]; }
+        else if (name === 'g_TexelSizeHalf') { const ls = out.fixed ? 1 : this.fxScale || 1; v = [0.5 * ls / out.w, 0.5 * ls / out.h]; }
         else if (name === 'g_Screen') v = [this.canvas.width, this.canvas.height, this.canvas.width / this.canvas.height];
         else if (/^g_PointerPosition/.test(name)) { v = ptr; this.usesPointer = true; }
         else if (/^g_ParallaxPosition/.test(name)) { v = this.parallax ? [0.5 + this.parallax.cur[0], 0.5 + this.parallax.cur[1]] : ptr; this.usesPointer = true; }
@@ -2278,7 +2291,9 @@
         if (!interval || now - this.last >= interval - 2) {
           this.last = now;
           const t0 = performance.now();
+          const q = this.beginGpuTimer();
           try { this.render(now); } catch (err) { warn('render', err.stack); }
+          this.endGpuTimer(q);
           this.adapt(performance.now() - t0, interval || 16.7);
         }
         if (this.isAnimated) this.raf = requestAnimationFrame(loop);
@@ -2314,18 +2329,43 @@
 
     setPointer(p) { this.pointer = p; }
 
-    // Adaptive resolution: CPU-side frame cost is a good proxy for GPU back-pressure in WebGL
-    // (calls block when the GPU queue is full). Only enabled when the user allows it.
+    beginGpuTimer() {
+      const gl = this.gl; const tq = this.tq;
+      if (!tq || this.tqPending.length > 4) return null;
+      const q = gl.createQuery();
+      gl.beginQuery(tq.TIME_ELAPSED_EXT, q);
+      return q;
+    }
+
+    endGpuTimer(q) {
+      const gl = this.gl; const tq = this.tq;
+      if (q) { gl.endQuery(tq.TIME_ELAPSED_EXT); this.tqPending.push(q); }
+      // Results arrive a frame or two later.
+      while (this.tqPending.length) {
+        const p = this.tqPending[0];
+        if (!gl.getQueryParameter(p, gl.QUERY_RESULT_AVAILABLE)) break;
+        const ns = gl.getQueryParameter(p, gl.QUERY_RESULT);
+        this.tqPending.shift();
+        gl.deleteQuery(p);
+        if (gl.getParameter(tq.GPU_DISJOINT_EXT)) continue;
+        const ms = ns / 1e6;
+        this.gpuAvg = this.gpuAvg == null ? ms : this.gpuAvg * 0.9 + ms * 0.1;
+      }
+    }
+
+    // Adaptive resolution: watches the heavier of the CPU and GPU time per frame. A wallpaper must
+    // leave the GPU to the rest of the PC (apps, the compositor, recording), so the target is about
+    // half of the frame budget, not all of it: a scene holding the GPU at 100% stalls the whole desktop.
     adapt(ms, budget) {
       if (this.opts.adaptive === false) return;
       this.costAvg = this.costAvg == null ? ms : this.costAvg * 0.9 + ms * 0.1;
       this.adaptFrames = (this.adaptFrames || 0) + 1;
-      if (this.adaptFrames < 45) return;
+      if (this.adaptFrames < 30) return;
+      const load = Math.max(this.costAvg, this.gpuAvg || 0);
       const cur = this.dynScale ?? 1;
       let next = cur;
-      // Floor at 70%: below that the picture goes visibly soft, which users notice more than a few fps.
-      if (this.costAvg > budget * 0.65 && cur > 0.7) next = Math.max(0.7, cur * 0.88);
-      else if (this.costAvg < budget * 0.4 && cur < 1) next = Math.min(1, cur / 0.88);
+      if (load > budget * 0.55 && cur > 0.5) next = Math.max(0.5, cur * 0.85);
+      else if (load < budget * 0.3 && cur < 1) next = Math.min(1, cur / 0.9);
       if (next !== cur) { this.dynScale = next; this.adaptFrames = 0; }
     }
 

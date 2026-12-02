@@ -129,33 +129,43 @@ h1, h2, h3, .brand-name { font-family: "Segoe UI Variable Display", "Segoe UI", 
 kbd { font: 600 10.5px/1 "Segoe UI", system-ui, sans-serif; padding: 4px 5px; border-radius: 5px; color: var(--text-2); background: var(--panel-2); border: 1px solid var(--line); }
 .side-search:focus-within .keys { opacity: .4; }
 
-.nav { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; overflow-x: hidden; margin: 0 -12px; padding: 2px 12px; scrollbar-width: none; }
+.nav { position: relative; display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; overflow-x: hidden; margin: 0 -12px; padding: 2px 12px; scrollbar-width: none; }
 .nav::-webkit-scrollbar { display: none; }
 /* Group divider: a hairline that fades out at both ends. */
 .nav-sec { flex: none; height: 1px; margin: 10px 10px; background: linear-gradient(90deg, transparent, var(--line-2) 22%, var(--line-2) 78%, transparent); }
 .nav-item {
   position: relative; display: flex; align-items: center; gap: 12px; height: 42px; padding: 0 10px 0 13px; flex: none;
   border-radius: 14px; border: 1px solid transparent; background: none; color: var(--text-2); font-size: 13.5px; font-weight: 500; text-align: left; white-space: nowrap;
-  transition: background .2s, color .2s, border-color .2s, box-shadow .3s;
+  z-index: 1; transition: background .2s, color .2s, border-color .2s, box-shadow .3s;
 }
-.nav-item .ico { width: 20px; height: 20px; stroke-width: 1.5; color: var(--text-3); transition: color .2s, filter .3s; }
+.nav-item .ico { width: 20px; height: 20px; stroke-width: 1.5; color: var(--text-3); transition: color .2s, filter .3s, transform .3s cubic-bezier(.34, 1.56, .64, 1); }
+.nav-item:hover .ico { transform: translateY(-1px) scale(1.08); }
+.nav-item:active .ico { transform: scale(.9); transition-duration: .1s; }
+.nav-item.just .ico { animation: nav-pop .5s cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes nav-pop { 0% { transform: scale(.7) rotate(-8deg); } 60% { transform: scale(1.15) rotate(2deg); } 100% { transform: none; } }
 .nav-item .txt { overflow: hidden; text-overflow: ellipsis; }
 .nav-item:hover { background: var(--panel-2); color: var(--text); }
+.nav-item.on:hover { background: none; }
 .nav-item:hover .ico { color: var(--text-2); }
-/* Active: a dark pill lit by the accent from its left end, a glowing rim and a lit marker on the panel's edge. */
-.nav-item.on {
-  color: var(--text); font-weight: 600;
+/* Active: a dark pill lit by the accent from its left end, a glowing rim and a lit marker on the panel's edge.
+   It is one element (.nav-ind) that glides to the selected item. */
+.nav-item.on { color: var(--text); font-weight: 600; }
+.nav-ind {
+  position: absolute; top: 0; left: 0; z-index: 0; border-radius: 14px; pointer-events: none;
+  transition: transform .45s cubic-bezier(.22, 1, .36, 1), width .3s, height .3s, border-radius .3s, opacity .2s;
   background:
     linear-gradient(90deg, color-mix(in srgb, var(--accent) 30%, transparent), color-mix(in srgb, var(--accent) 6%, transparent) 42%, rgba(255, 255, 255, .025));
   box-shadow: -6px 0 20px -8px var(--accent), inset 0 1px 0 rgba(255, 255, 255, .08), inset 9px 0 14px -11px color-mix(in srgb, var(--accent) 70%, #fff);
 }
 /* The rim: a 1px gradient ring (masked so the translucent fill stays clean). */
-.nav-item.on::after { content: ""; position: absolute; inset: -1px; padding: 1px; border-radius: inherit; pointer-events: none; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 25%, rgba(255, 255, 255, .12)) 45%, rgba(255, 255, 255, .1)); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+.nav-ind::after { content: ""; position: absolute; inset: -1px; padding: 1px; border-radius: inherit; pointer-events: none; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 25%, rgba(255, 255, 255, .12)) 45%, rgba(255, 255, 255, .1)); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
 .nav-item.on .ico { color: var(--text); filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 70%, transparent)); }
-.nav-item.on::before { content: ""; position: absolute; left: -13px; top: 50%; width: 3px; height: 18px; margin-top: -9px; border-radius: 0 3px 3px 0; background: color-mix(in srgb, var(--accent) 80%, #fff); box-shadow: 0 0 8px 1px var(--accent), 0 0 18px 2px color-mix(in srgb, var(--accent) 55%, transparent); }
+.nav-ind::before { content: ""; position: absolute; left: -13px; top: 50%; width: 3px; height: 18px; margin-top: -9px; border-radius: 0 3px 3px 0; background: color-mix(in srgb, var(--accent) 80%, #fff); box-shadow: 0 0 8px 1px var(--accent), 0 0 18px 2px color-mix(in srgb, var(--accent) 55%, transparent); }
 .nav-item .count { margin-left: auto; min-width: 26px; height: 20px; padding: 0 7px; border-radius: 7px; display: grid; place-items: center; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; border: 1px solid var(--line-2); background: rgba(0, 0, 0, .18); color: var(--text-2); }
 .nav-item.on .count { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-2)); color: var(--text); }
 [data-theme="light"] .nav-item.on { color: var(--text); }
+.nav-ind.moving::before { animation: nav-mark .45s ease; }
+@keyframes nav-mark { 0%, 100% { height: 18px; margin-top: -9px; } 40% { height: 30px; margin-top: -15px; } }
 [data-theme="light"] .nav-item .count { background: rgba(255, 255, 255, .5); }
 
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
@@ -194,9 +204,8 @@ kbd { font: 600 10.5px/1 "Segoe UI", system-ui, sans-serif; padding: 4px 5px; bo
 .app[data-side="mini"] .nav { margin: 0 -10px; padding: 2px 10px; }
 .app[data-side="mini"] .nav-item { justify-content: center; padding: 0; width: 44px; height: 44px; margin: 0 auto; border-radius: 50%; }
 .app[data-side="mini"] .nav-sec { margin: 8px 12px; }
-.app[data-side="mini"] .nav-item.on::before { left: -13px; }
-.app[data-side="mini"] .nav-item.on { background: radial-gradient(circle at 0 50%, color-mix(in srgb, var(--accent) 26%, transparent), rgba(255, 255, 255, .025) 75%); }
-.app[data-side="mini"] .nav-item.on::after { background: linear-gradient(90deg, var(--accent), rgba(255, 255, 255, .1) 70%); }
+.app[data-side="mini"] .nav-ind { border-radius: 50%; background: radial-gradient(circle at 0 50%, color-mix(in srgb, var(--accent) 26%, transparent), rgba(255, 255, 255, .025) 75%); }
+.app[data-side="mini"] .nav-ind::after { background: linear-gradient(90deg, var(--accent), rgba(255, 255, 255, .1) 70%); }
 .app[data-side="mini"] .np { align-items: center; padding: 7px 4px; border-color: transparent; background: none; }
 .app[data-side="mini"] .np-top { justify-content: center; }
 

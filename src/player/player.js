@@ -398,11 +398,28 @@ window.player.onConfig((c) => {
 
 // Watchdog: when frames stop being produced while the wallpaper should be playing (the layer lost
 // its compositor, e.g. after sleep), the main process rebuilds it. One frame request every 8 s.
+// Videos are watched too: a decoder that stops (GPU busy or reset) leaves a frozen picture while the
+// sound goes on. First a nudge (seek + play), then a rebuild if the picture is still stuck.
+let videoStuck = 0;
 setInterval(() => {
   if (!cfg || cfg.preview || state.paused || !el || !window.player.stalled) return;
   let fired = false;
   requestAnimationFrame(() => { fired = true; });
-  setTimeout(() => { if (!fired && !state.paused) window.player.stalled(); }, 2500);
+  const v = el.tagName === 'VIDEO' && !el.paused ? el : null;
+  const q0 = v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : 0;
+  const t0 = v ? v.currentTime : 0;
+  setTimeout(() => {
+    if (state.paused) return;
+    if (!fired) { window.player.stalled(); return; }
+    if (!v || v !== el || v.paused) { videoStuck = 0; return; }
+    const moved = v.currentTime !== t0 || (v.getVideoPlaybackQuality && v.getVideoPlaybackQuality().totalVideoFrames !== q0);
+    if (moved) { videoStuck = 0; return; }
+    videoStuck++;
+    console.warn('[player] vídeo parado (' + videoStuck + ')');
+    if (videoStuck >= 2) { videoStuck = 0; window.player.stalled(); return; }
+    try { v.currentTime = v.currentTime + 0.001; } catch { /* not seekable */ }
+    v.play().catch(() => {});
+  }, 2500);
 }, 8000);
 
 window.player.onState((s) => {
