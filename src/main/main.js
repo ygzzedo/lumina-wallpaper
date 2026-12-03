@@ -588,9 +588,12 @@ function setGlobal(patch) {
 
 // ---------------------------------------------------------------- Wallpaper Engine + security
 
+// Extra WE project folders: the user's, plus LUMINA_EXTRA_DIRS (dev: probe scenes, separated by ";").
+const weDirs = () => [...(settings.get('weExtraDirs') || []), ...(process.env.LUMINA_EXTRA_DIRS ? process.env.LUMINA_EXTRA_DIRS.split(';') : [])];
+
 function rescanWe() {
   if (!we) return;
-  try { we.scan(settings.get('weExtraDirs') || []); } catch (err) { console.warn('WE scan', err.message); }
+  try { we.scan(weDirs()); } catch (err) { console.warn('WE scan', err.message); }
   syncWalls();
   pushState();
 }
@@ -763,7 +766,7 @@ app.whenReady().then(() => {
   library.scan();
   setupSecurity();
   we = new WallpaperEngineLibrary({ shimFile: path.join(__dirname, '..', 'player', 'we-shim.js'), onChange: () => rescanWe() });
-  try { we.scan(settings.get('weExtraDirs') || []); } catch (err) { console.warn('WE scan', err.message); }
+  try { we.scan(weDirs()); } catch (err) { console.warn('WE scan', err.message); }
   protocol.handle('lumina-we', (req) => {
     try {
       const url = new URL(req.url);
@@ -967,7 +970,7 @@ async function devSceneSurvey(dir) {
         await new Promise((r) => setTimeout(r, 3000));
         const fps = s ? (s.frameNo - f0) / 3 : v && v.getVideoPlaybackQuality ? (v.getVideoPlaybackQuality().totalVideoFrames - q0) / 3 : null;
         return { fps, paused: s ? s.paused : v ? v.paused : null, vis: document.visibilityState, win: [innerWidth, innerHeight, devicePixelRatio], tag: c && c.tagName, canvas: c && c.tagName === 'CANVAS' ? [c.width, c.height] : null,
-          scene: s ? { w: s.sceneW, h: s.sceneH, texScale: s.texScale, dynScale: s.dynScale ?? 1, renderScale: s.opts.renderScale, cost: s.costAvg } : null,
+          scene: s ? { w: s.sceneW, h: s.sceneH, texScale: s.texScale, dynScale: s.dynScale ?? 1, fpsCap: s.fpsCap || 0, fxTier: s.fxTier || 0, renderScale: s.opts.renderScale, cost: s.costAvg, gpu: s.gpuAvg } : null,
           video: v ? { w: v.videoWidth, h: v.videoHeight, q: v.getVideoPlaybackQuality ? (({ totalVideoFrames, droppedVideoFrames }) => ({ totalVideoFrames, droppedVideoFrames }))(v.getVideoPlaybackQuality()) : null } : null }; })()`).catch((err) => ({ err: err.message }));
       logs.push(`${item.id} METRICS ${JSON.stringify({ img: img.getSize(), state: entry.state, ...m })}`);
       // Pacing: intervals between presented frames over 5 s (hitches show as a high p95/max).
@@ -1040,7 +1043,7 @@ async function devSequence(spec) {
       const entry = walls.get(display.id);
       if (!entry || entry.win.isDestroyed()) { log('NO-WALL'); continue; }
       const st = await entry.win.webContents.executeJavaScript(`(() => { const c = document.querySelector('#stage .layer:last-child'); const sc = c && c.__scene; const v = c && c.tagName === 'VIDEO' ? c : null;
-        return { tag: c && c.tagName, layers: document.querySelectorAll('#stage .layer').length, fallback: c && c.dataset.fallback, f: sc ? sc.frameNo : null, dyn: sc ? +(sc.dynScale ?? 1).toFixed(2) : null, rs: sc ? sc.opts.renderScale : null, cost: sc && sc.costAvg != null ? +sc.costAvg.toFixed(1) : null, gpu: sc && sc.gpuAvg != null ? +sc.gpuAvg.toFixed(1) : null, paused: sc ? sc.paused : v ? v.paused : null,
+        return { tag: c && c.tagName, layers: document.querySelectorAll('#stage .layer').length, fallback: c && c.dataset.fallback, f: sc ? sc.frameNo : null, dyn: sc ? +(sc.dynScale ?? 1).toFixed(2) : null, cap: sc ? sc.fpsCap || 0 : null, tier: sc ? sc.fxTier || 0 : null, rs: sc ? sc.opts.renderScale : null, cost: sc && sc.costAvg != null ? +sc.costAvg.toFixed(1) : null, gpu: sc && sc.gpuAvg != null ? +sc.gpuAvg.toFixed(1) : null, paused: sc ? sc.paused : v ? v.paused : null,
           vt: v ? +v.currentTime.toFixed(2) : null, vf: v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : null, ready: v ? v.readyState : null }; })()`).catch((err) => ({ err: err.message }));
       const d = prev ? { df: st.f != null && prev.f != null ? st.f - prev.f : null, dvt: st.vt != null && prev.vt != null ? +(st.vt - prev.vt).toFixed(2) : null, dvf: st.vf != null && prev.vf != null ? st.vf - prev.vf : null } : {};
       log('STATE', id, `t+${((Date.now() - ta) / 1000).toFixed(0)}`, JSON.stringify({ ...st, ...d }));

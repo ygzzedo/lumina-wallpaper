@@ -58,6 +58,7 @@ async function loadScene(canvas, c) {
   const scene = new WeScene(canvas, c.url, {
     props: c.weProps || {}, fps: c.fps ?? 30, sceneFile: c.sceneFile || 'scene.json',
     renderScale: (c.renderScale ?? 1) * ctxPenalty, adaptive: c.adaptive !== false,
+    lowMemory: ctxPenalty < 1, // a lost context: load textures at screen-size mip levels
   });
   canvas.__scene = scene;
   canvas.addEventListener('webglcontextlost', (e) => {

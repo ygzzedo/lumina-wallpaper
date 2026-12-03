@@ -39,6 +39,51 @@
     return dst;
   }
 
+  // Largest power-of-two fraction (1, 1/2, 1/4, 1/8) that is still >= x. Buffers sized this way sample
+  // their source from a whole mip level, which looks like WE's full-size buffers shown smaller.
+  function pow2Fit(x) {
+    const v = Math.max(0.125, Math.min(1, x || 1));
+    return Math.pow(2, -Math.floor(Math.log2(1 / v) + 1e-3));
+  }
+
+  // Arguments of every call matched by `re` (which ends at the opening parenthesis) in `code`.
+  function callArgs(code, re) {
+    const out = [];
+    let m;
+    while ((m = re.exec(code))) {
+      let depth = 1; let arg = ''; const args = [];
+      for (let i = m.index + m[0].length; i < code.length; i++) {
+        const c = code[i];
+        if (c === '(') depth++;
+        else if (c === ')' && --depth === 0) break;
+        if (c === ',' && depth === 1) { args.push(arg.trim()); arg = ''; continue; }
+        arg += c;
+      }
+      args.push(arg.trim());
+      out.push(args);
+    }
+    return out;
+  }
+
+  // Does an effect shader read the layer image (g_Texture0) anywhere but at its own pixel? Displacement,
+  // blur and distortion effects do: each such pass blurs a little at the resolution it runs at, so WE's
+  // texture-resolution buffers keep them crisp. A vertex shader that moves v_TexCoord counts too.
+  function resamplesImage(vs, fs) {
+    const strip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const f = strip(fs); const v = strip(vs);
+    const own = (a) => /^v_TexCoord(\.xy)?$/.test(a.replace(/\s+/g, ''));
+    for (const args of callArgs(f, /\b(?:texSample2D|texSample2DLod|texture2D|texture2DLod|texture|textureLod)\s*\(/g)) {
+      if (args[0] === 'g_Texture0' && !own(args[1] || '')) return true;
+    }
+    const asg = /\bv_TexCoord(\.xy|\.x|\.y)?\s*=\s*([^;]+);/g;
+    let m;
+    while ((m = asg.exec(v))) {
+      const rhs = m[2].replace(/\s+/g, '');
+      if (!/^a_TexCoord(\.xy|\.xyxy)?$/.test(rhs) && !/^vec4\(a_TexCoord(\.xy)?,/.test(rhs)) return true;
+    }
+    return false;
+  }
+
   // ------------------------------------------------------------------ TEX parsing
   function parseTex(buf) {
     const dv = new DataView(buf);
@@ -137,6 +182,7 @@
       this.props = opts.props || {};
       this.V = makeVal(this.props);
       this.fps = opts.fps ?? 30;
+      this.loadAdapt();
       this.paused = false;
       this.volume = 0.5;
       this.muted = false;
@@ -299,7 +345,7 @@
           const ow = probe.width; const oh = probe.height;
           probe.close();
           const bmp = await this.decodeImage(buf, ow, oh);
-          const out = this.uploadBitmap(bmp, bmp.width, bmp.height, false);
+          const out = this.uploadBitmap(bmp, bmp.width, bmp.height, false, bmp.width, bmp.height, true);
           Object.assign(out, { tw: ow, th: oh, iw: ow, ih: oh });
           return out;
         }
@@ -325,8 +371,9 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     }
 
-    // Uploads `src` (w x h) at the top-left of an allocW x allocH texture.
-    uploadBitmap(src, w, h, clamp, allocW = w, allocH = h) {
+    // Uploads `src` (w x h) at the top-left of an allocW x allocH texture. `mips`: build mip levels
+    // (WE samples a TEX file's own levels with trilinear filtering, and none when the file has one level).
+    uploadBitmap(src, w, h, clamp, allocW = w, allocH = h, mips = true) {
       const gl = this.gl;
       const tex = this.newTex(clamp);
       if (allocW !== w || allocH !== h) {
@@ -335,19 +382,25 @@
       } else {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
       }
-      this.mipmap();
+      if (mips) this.mipmap();
       return { tex, w: allocW, h: allocH, tw: allocW, th: allocH, iw: w, ih: h, uvW: w / allocW, uvH: h / allocH };
     }
 
-    // Textures load near full size, like WE (effect buffers follow the on-screen size), and the GPU's mipmaps
-    // make the best downscale. Images are kept at up to 1.5x their on-screen size (pre-shrinking to
-    // exactly screen size softened them; full 4K textures exhaust shared video memory on integrated GPUs).
-    get decodeScale() { return Math.min(1, 1.5 * (this.texScale || 1)); }
+    // Textures load at full size, like WE with "texture resolution: full": the GPU picks the mip level.
+    // (Shrinking them beforehand made the GPU blend in a blurrier level: 4K scenes looked soft.)
+    // Only huge images (over 8K x 4K pixels) are halved, in powers of two. After a lost WebGL context
+    // (`lowMemory`, usually video memory running out) images stop at the power-of-two fraction that
+    // still covers the screen: the same mip level the GPU would show, for a quarter of the memory.
+    decodeScaleFor(w, h) {
+      let k = this.opts.lowMemory ? pow2Fit(this.texScale || 1) : 1;
+      while (w * h * k * k > 7680 * 4320 && k > 0.125) k /= 2;
+      return k;
+    }
 
     async decodeImage(data, origW, origH) {
-      const s = this.decodeScale;
+      const s = this.decodeScaleFor(origW, origH);
       const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
-      if (s < 0.95 && origW > 256 && origH > 256) Object.assign(opts, { resizeWidth: Math.max(1, Math.round(origW * s)), resizeHeight: Math.max(1, Math.round(origH * s)), resizeQuality: 'high' });
+      if (s < 1) Object.assign(opts, { resizeWidth: Math.max(1, Math.round(origW * s)), resizeHeight: Math.max(1, Math.round(origH * s)), resizeQuality: 'high' });
       return createImageBitmap(new Blob([data]), opts);
     }
 
@@ -369,10 +422,10 @@
       } else if (t.fif !== -1) {
         const bmp = await this.decodeImage(data, mip.w, mip.h);
         const k = bmp.width / mip.w;
-        out = this.uploadBitmap(bmp, bmp.width, bmp.height, clamp, Math.max(bmp.width, Math.round(tw * k)), Math.max(bmp.height, Math.round(th * k)));
+        out = this.uploadBitmap(bmp, bmp.width, bmp.height, clamp, Math.max(bmp.width, Math.round(tw * k)), Math.max(bmp.height, Math.round(th * k)), t.images[0].length > 1);
         Object.assign(out, { tw, th, iw: t.iw, ih: t.ih });
       } else {
-        const tex = this.uploadRaw(t, mip, data, clamp);
+        const tex = this.uploadRaw(t, mip, data, clamp, t.images[0]);
         out = { tex, w: mip.w, h: mip.h, tw: mip.w, th: mip.h, iw: t.iw, ih: t.ih, uvW: Math.min(1, t.iw / mip.w) || 1, uvH: Math.min(1, t.ih / mip.h) || 1 };
         // Sprite sheets spread over several images (frames carry an imageId).
         if (t.images.length > 1 && t.frames && t.frames.some((fr) => fr.imageId > 0)) {
@@ -380,7 +433,7 @@
           for (let im = 1; im < t.images.length; im++) {
             const m = t.images[im] && t.images[im][0];
             if (!m) break;
-            out.images.push(this.uploadRaw(t, m, m.compressed ? lz4(m.data, m.rawSize) : m.data, clamp));
+            out.images.push(this.uploadRaw(t, m, m.compressed ? lz4(m.data, m.rawSize) : m.data, clamp, t.images[im]));
           }
         }
       }
@@ -402,25 +455,53 @@
       return out;
     }
 
-    /** Uploads one raw/DXT image of a TEX file; returns the GL texture. */
-    uploadRaw(t, mip, data, clamp) {
+    /**
+     * Uploads one raw/DXT image of a TEX file; returns the GL texture. `chain` is the image's list of mip
+     * levels: like WE, a file with several levels is sampled with them (trilinear), one with a single
+     * level without mipmaps.
+     */
+    uploadRaw(t, mip, data, clamp, chain) {
       const gl = this.gl;
       {
         const tex = this.newTex(clamp);
         const fmt = t.format;
-        if (fmt === 0) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mip.w, mip.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-          this.mipmap();
-        } else if (fmt === 8) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, mip.w, mip.h, 0, gl.RG, gl.UNSIGNED_BYTE, data);
-          this.mipmap();
-        } else if (fmt === 9) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, mip.w, mip.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
-          this.mipmap();
+        const levels = chain ? chain.length : 1;
+        if (fmt === 0 || fmt === 8 || fmt === 9) {
+          const ifmt = fmt === 0 ? gl.RGBA : fmt === 8 ? gl.RG8 : gl.LUMINANCE;
+          const efmt = fmt === 0 ? gl.RGBA : fmt === 8 ? gl.RG : gl.LUMINANCE;
+          gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, mip.w, mip.h, 0, efmt, gl.UNSIGNED_BYTE, data);
+          // The file's own smaller levels, exactly as WE samples them.
+          gl.getError();
+          let top = 0;
+          for (let m = 1; m < levels; m++) {
+            const c = chain[m];
+            if (!c || !c.w || !c.h) break;
+            gl.texImage2D(gl.TEXTURE_2D, m, ifmt, c.w, c.h, 0, efmt, gl.UNSIGNED_BYTE, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+            if (gl.getError() !== gl.NO_ERROR) break;
+            top = m;
+          }
+          if (top > 0) {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, top);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+          }
         } else if (fmt === 4 || fmt === 6 || fmt === 7) {
           if (!this.s3tc) throw new Error('DXT não suportado pela GPU');
           const internal = fmt === 4 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT : fmt === 6 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT3_EXT : this.s3tc.COMPRESSED_RGBA_S3TC_DXT1_EXT;
           gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internal, mip.w, mip.h, 0, data);
+          // The file's own smaller levels (compressed GPU textures cannot generate them).
+          gl.getError();
+          let top = 0;
+          for (let m = 1; m < levels; m++) {
+            const c = chain[m];
+            if (!c || !c.w || !c.h) break;
+            gl.compressedTexImage2D(gl.TEXTURE_2D, m, internal, c.w, c.h, 0, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+            if (gl.getError() !== gl.NO_ERROR) break;
+            top = m;
+          }
+          if (top > 0) {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, top);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+          }
         } else {
           throw new Error(`formato ${fmt} não suportado`);
         }
@@ -498,8 +579,9 @@
       const gl = this.gl;
       const w = tex.iw || tex.w; const h = tex.ih || tex.h;
       const animated = !!(model.skeleton && model.anims.size && layers.some((l) => l.visible !== false && model.anims.has(Number(l.animation))));
-      // Animated puppets redraw every frame: keep their buffer near screen resolution.
-      const ps = animated ? Math.max(0.25, Math.min(1, this.decodeScale * (this.opts.renderScale ?? 1))) : 1;
+      // Animated puppets redraw every frame: their buffer is the power-of-two fraction of the atlas that
+      // still covers the screen (sampled from the matching mip level, so it stays as sharp as WE's).
+      const ps = animated ? Math.max(0.125, pow2Fit(this.texScale || 1) * Math.min(1, this.opts.renderScale ?? 1)) : 1;
       const pw = Math.max(1, Math.round(w * ps)); const ph = Math.max(1, Math.round(h * ps));
       if (!this.puppetProg) {
         this.puppetProg = this.compile(
@@ -892,6 +974,7 @@
           if (r.repairs) this.stats.repaired = (this.stats.repaired || 0) + 1;
           // Shaders that write a_Position straight to gl_Position expect normalized coordinates.
           r.program.__ndc = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(vsRaw);
+          r.program.__resamples = resamplesImage(vsRaw, fsRaw);
           return r.program;
         } catch (err) {
           // Too many varyings for this GPU (WebGL limit): fall back to the effect's own lower
@@ -905,6 +988,8 @@
                 const r = window.WeShaderCompat.buildProgram(this.gl, vsRaw, fsRaw, { ...defines, [combo]: v });
                 this.stats.degraded = (this.stats.degraded || 0) + 1;
                 warn(`efeito ${shaderName}: ${combo} reduzido de ${curVal} para ${v} (limite da GPU)`);
+                r.program.__ndc = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(vsRaw);
+                r.program.__resamples = resamplesImage(vsRaw, fsRaw);
                 return r.program;
               } catch { /* try a smaller value */ }
             }
@@ -1458,11 +1543,9 @@
     // ---------------------------------------------------------------- frame
     resize() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      // Internal render scale: user quality preset x adaptive scale (heavy scenes drop resolution
-      // before they drop frames; the final blit upscales smoothly).
-      // The adaptive factor shrinks effect buffers first; the final picture only drops below full
-      // resolution when effects alone are not enough (dynScale under 0.75).
-      const rs = Math.max(0.35, Math.min(1, (this.opts.renderScale ?? 1) * Math.min(1, (this.dynScale ?? 1) / 0.75)));
+      // Internal render scale: the user's quality preset only. Like WE, the picture is never rendered
+      // below the screen's resolution: heavy scenes lower their frame rate instead (see adapt()).
+      const rs = Math.max(0.35, Math.min(1, this.opts.renderScale ?? 1));
       const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr * rs));
       const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr * rs));
       if (this.canvas.width === w && this.canvas.height === h && this.sceneFbo) return;
@@ -1527,6 +1610,15 @@
       const gl = this.gl;
       gl.bindFramebuffer(gl.FRAMEBUFFER, f ? f.fb : null);
       gl.viewport(0, 0, f ? f.w : this.canvas.width, f ? f.h : this.canvas.height);
+    }
+
+    // Pins sampling of `tex` to one mip level (null: back to normal). Leaves texture unit 0 active.
+    lodClamp(tex, level) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MIN_LOD, level == null ? -1000 : level);
+      gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MAX_LOD, level == null ? 1000 : level);
     }
 
     drawBasic(texture, color, format = 0) {
@@ -2041,8 +2133,18 @@
         const generated = srcTex === this.whiteTex || srcTex === this.blackTex || (l.tex.iw || l.tex.w) <= 2;
         const texW = srcTex === this.sceneCopy ? sw : generated ? Math.abs(l.size[0] * l.scale[0]) : (l.tex.iw || l.tex.w);
         const texH = srcTex === this.sceneCopy ? sh : generated ? Math.abs(l.size[1] * l.scale[1]) : (l.tex.ih || l.tex.h);
-        const onScreen = srcTex === this.sceneCopy ? 1 : Math.min(1, Math.max(sw / Math.max(1, texW), sh / Math.max(1, texH), 0.25));
-        const k = Math.max(0.2, onScreen * Math.min(1, this.dynScale ?? 1));
+        // Like WE, effects that move or blur the image run at the texture's resolution and the result is
+        // shown without mipmaps (several displacement passes in a row stay crisp; at screen size each pass
+        // would blur a little). Per-pixel chains (tint, blend, overlays) use the power-of-two fraction that
+        // still covers the on-screen size: their source is a whole mip level, so they look the same for a
+        // fraction of the work. A scene too heavy for the GPU even at 15 fps steps down (fxTier, set by
+        // adapt()): power-of-two fraction for every layer, then the exact on-screen size.
+        const onScreen = srcTex === this.sceneCopy ? 1 : Math.min(1, Math.max(sw / Math.max(1, texW), sh / Math.max(1, texH), 0.125));
+        const resamples = !!(l.basePass && l.basePass.program && l.basePass.program.__resamples)
+          || effects.some((e) => e.passes.some((p) => p.program && p.program.__resamples));
+        const tier = Math.max(this.fxTier || 0, resamples ? 0 : 1);
+        const fit = tier === 0 ? 1 : tier === 1 ? pow2Fit(onScreen) : onScreen;
+        const k = Math.max(0.1, fit * Math.min(1, this.dynScale ?? 1));
         const w = Math.min(4096, Math.max(8, Math.round(texW * k)));
         const h = Math.min(4096, Math.max(8, Math.round(texH * k)));
         // Logical (texture) size the effect shaders are written for.
@@ -2055,6 +2157,11 @@
         this.target(fa);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
+        // The base pass reads one mip level: the smallest that is still at least the buffer's size (level 0
+        // down to half size). That is a plain bilinear downscale, as crisp as WE's full-size buffer shown
+        // smaller; trilinear filtering would blend in the next, blurrier level.
+        const pin = srcTex !== this.sceneCopy && srcTex.tex ? srcTex.tex : null;
+        if (pin) this.lodClamp(pin, Math.max(0, Math.floor(Math.log2(Math.max(1, texW) / w) + 1e-3)));
         // Like WE, colour and opacity belong to the base pass: effects see the tinted layer
         // (a black solid layer with a generator effect must not end up black).
         let cur = fa;
@@ -2075,6 +2182,7 @@
           tinted = true;
           this.fullQuad(uv[0], uv[1], uv[2], uv[3]);
         }
+        if (pin) this.lodClamp(pin, null);
         for (const e of effects) {
           for (const p of e.passes) {
             const res = this.runPass(e, p, cur, other, time, w, h);
@@ -2287,9 +2395,13 @@
       const loop = (now) => {
         this.raf = 0;
         if (this.paused || this.destroyed) return;
-        const interval = this.fps > 0 ? 1000 / this.fps : 0;
+        const cap = this.fpsCap || 0;
+        const fps = this.fps > 0 ? (cap ? Math.min(this.fps, cap) : this.fps) : cap;
+        const interval = fps > 0 ? 1000 / fps : 0;
+        // The frame clock advances by whole intervals (it does not snap to the late vsync), so the
+        // requested rate holds on monitors whose refresh is not a multiple of it (30 fps at 77-87 Hz).
         if (!interval || now - this.last >= interval - 2) {
-          this.last = now;
+          this.last = interval && now - this.last < interval * 2 ? this.last + interval : now;
           const t0 = performance.now();
           const q = this.beginGpuTimer();
           try { this.render(now); } catch (err) { warn('render', err.stack); }
@@ -2314,7 +2426,7 @@
       this.applySound();
     }
 
-    setFps(f) { this.fps = f; }
+    setFps(f) { this.fps = f; } // keeps the adaptive cap (adapt() steps it back up when there is room)
 
     setAudio(volume, muted) { this.volume = volume; this.muted = muted; this.applySound(); }
 
@@ -2353,20 +2465,58 @@
       }
     }
 
-    // Adaptive resolution: watches the heavier of the CPU and GPU time per frame. A wallpaper must
-    // leave the GPU to the rest of the PC (apps, the compositor, recording), so the target is about
-    // half of the frame budget, not all of it: a scene holding the GPU at 100% stalls the whole desktop.
+    // Adaptive quality: watches the heavier of the CPU and GPU time per frame. A wallpaper must leave
+    // the GPU to the rest of the PC (apps, the compositor, recording), so the target is about half of
+    // the frame budget: a scene holding the GPU at 100% stalls the whole desktop. Like WE, heavy scenes
+    // keep their full resolution and lower their frame rate (down to 15 fps); only a scene that still
+    // takes over 60% of the GPU at 15 fps gets smaller effect buffers (fxTier, then dynScale).
+    // Lowering comes quickly (every 20 frames); raising waits for 90 calm frames.
     adapt(ms, budget) {
       if (this.opts.adaptive === false) return;
       this.costAvg = this.costAvg == null ? ms : this.costAvg * 0.9 + ms * 0.1;
       this.adaptFrames = (this.adaptFrames || 0) + 1;
-      if (this.adaptFrames < 30) return;
+      if (this.adaptFrames < 20) return;
       const load = Math.max(this.costAvg, this.gpuAvg || 0);
-      const cur = this.dynScale ?? 1;
-      let next = cur;
-      if (load > budget * 0.55 && cur > 0.5) next = Math.max(0.5, cur * 0.85);
-      else if (load < budget * 0.3 && cur < 1) next = Math.min(1, cur / 0.9);
-      if (next !== cur) { this.dynScale = next; this.adaptFrames = 0; }
+      const STEPS = [60, 48, 40, 30, 24, 20, 15];
+      const top = this.fps > 0 ? this.fps : 60;
+      const cap = this.fpsCap || top;
+      const dyn = this.dynScale ?? 1;
+      const tier = this.fxTier || 0;
+      if (load > budget * 0.55) {
+        // Straight to the highest rate at which this load keeps the GPU about half free.
+        const lower = STEPS.find((v) => v < cap && v * load <= 550) || (cap > 15 ? 15 : 0);
+        if (lower) this.fpsCap = lower;
+        else if (load <= budget * 0.6) return;
+        else if (tier < 2) this.fxTier = tier + 1;
+        else if (dyn > 0.6) this.dynScale = Math.max(0.6, dyn * 0.85);
+        else return;
+      } else {
+        if (this.adaptFrames < 90) return;
+        if (dyn < 1 && load < budget * 0.4) this.dynScale = Math.min(1, dyn / 0.9);
+        // A tier up can cost up to 4x the effect work: only with plenty of room.
+        else if (tier > 0 && load < budget * 0.1) this.fxTier = tier - 1;
+        else {
+          // Back up one step when the same work fits comfortably in the shorter frame.
+          const higher = STEPS.slice().reverse().find((v) => v > cap && v <= top) || (cap < top ? top : 0);
+          if (!higher || load > (1000 / higher) * 0.4) return;
+          this.fpsCap = higher >= top ? 0 : higher;
+        }
+      }
+      this.adaptFrames = 0;
+      this.saveAdapt();
+    }
+
+    // Where adaptation settled for this wallpaper: the next load starts there.
+    saveAdapt() {
+      try { localStorage.setItem('lumina.adapt:' + this.base, JSON.stringify({ c: this.fpsCap || 0, t: this.fxTier || 0, d: this.dynScale ?? 1 })); } catch { /* no storage */ }
+    }
+
+    loadAdapt() {
+      if (this.opts.adaptive === false) return;
+      try {
+        const m = JSON.parse(localStorage.getItem('lumina.adapt:' + this.base) || 'null');
+        if (m) { this.fpsCap = m.c || 0; this.fxTier = m.t || 0; this.dynScale = m.d ?? 1; }
+      } catch { /* no storage */ }
     }
 
     setQuality(renderScale, adaptive) {
