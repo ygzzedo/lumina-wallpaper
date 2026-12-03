@@ -17,26 +17,99 @@
 
   const lenientJson = (t) => window.WeShaderCompat.lenientJson(t);
 
+  // LZ4 block decoder. Long literal runs and matches are copied natively (set / copyWithin / fill), short
+  // ones byte by byte; a match that overlaps its own output repeats its pattern in growing chunks.
   function lz4(src, outSize) {
     const dst = new Uint8Array(outSize);
+    const n = src.length;
     let s = 0;
     let d = 0;
-    while (s < src.length) {
+    while (s < n) {
       const token = src[s++];
       let lit = token >> 4;
       if (lit === 15) { let b; do { b = src[s++]; lit += b; } while (b === 255); }
-      dst.set(src.subarray(s, s + lit), d);
-      s += lit; d += lit;
-      if (s >= src.length || d >= outSize) break;
+      if (lit) {
+        if (lit > outSize - d) lit = outSize - d;
+        if (lit < 24) { for (let i = 0; i < lit; i++) dst[d + i] = src[s + i]; } else dst.set(src.subarray(s, s + lit), d);
+        s += lit; d += lit;
+      }
+      if (s >= n || d >= outSize) break;
       const off = src[s] | (src[s + 1] << 8);
       s += 2;
       let ml = token & 15;
       if (ml === 15) { let b; do { b = src[s++]; ml += b; } while (b === 255); }
       ml += 4;
-      let m = d - off;
-      for (let i = 0; i < ml && d < outSize; i++) dst[d++] = dst[m++];
+      if (ml > outSize - d) ml = outSize - d;
+      const m = d - off;
+      if (off >= ml) {
+        if (ml < 24) { for (let i = 0; i < ml; i++) dst[d + i] = dst[m + i]; } else dst.copyWithin(d, m, m + ml);
+        d += ml;
+      } else if (off === 1) {
+        dst.fill(dst[m], d, d + ml);
+        d += ml;
+      } else {
+        const end = d + ml;
+        while (d < end) { const k = Math.min(end - d, d - m); dst.copyWithin(d, m, m + k); d += k; }
+      }
     }
     return dst;
+  }
+
+  // Pixel size in a PNG or JPEG header, before any EXIF rotation (null if not found).
+  function imageSize(u8) {
+    if (u8.length > 24 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+      const w = ((u8[16] << 24) | (u8[17] << 16) | (u8[18] << 8) | u8[19]) >>> 0;
+      const h = ((u8[20] << 24) | (u8[21] << 16) | (u8[22] << 8) | u8[23]) >>> 0;
+      return w && h ? [w, h] : null;
+    }
+    if (u8.length > 4 && u8[0] === 0xff && u8[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < u8.length) {
+        if (u8[i] !== 0xff) { i++; continue; }
+        const m = u8[i + 1];
+        if (m === 0xff) { i++; continue; }
+        if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+          const h = (u8[i + 5] << 8) | u8[i + 6];
+          const w = (u8[i + 7] << 8) | u8[i + 8];
+          return w && h ? [w, h] : null;
+        }
+        i += 2 + ((u8[i + 2] << 8) | u8[i + 3]);
+      }
+    }
+    return null;
+  }
+
+  // Frame pacing for a capped rate: returns the frame's time budget (ms) when a frame is due, else 0.
+  // The refresh period comes from rAF timestamps (a low percentile of recent gaps, so late frames do not
+  // count). When a whole number of refreshes gives a rate at most 5% under the requested one, every n-th
+  // refresh is drawn and each frame stays on screen equally long: 30 fps at 87 Hz becomes 29 fps, three
+  // refreshes each, rather than 30 fps with three frames a second shown for two. Otherwise the frame
+  // clock advances by whole intervals, so the requested rate holds where the refresh is not close to a
+  // multiple of it (30 fps at 77 Hz).
+  function pace(st, now, interval) {
+    if (st.rafPrev != null) {
+      const d = now - st.rafPrev;
+      if (d > 2 && d < 100) {
+        const g = st.rafGaps || (st.rafGaps = []);
+        g.push(d);
+        if (g.length > 60) g.shift();
+        st.rafN = (st.rafN || 0) + 1;
+        if (g.length >= 15 && st.rafN % 15 === 0) { const o = g.slice().sort((a, b) => a - b); st.vsync = o[Math.floor(o.length * 0.25)]; }
+      }
+    }
+    st.rafPrev = now;
+    if (!interval) { st.last = now; return 16.7; }
+    const P = st.vsync || 0;
+    const n = P ? Math.max(1, Math.ceil(interval / P - 0.02)) : 0;
+    if (n && n * P <= interval * 1.05) {
+      if (now - st.last < n * P - P / 2) return 0;
+      st.last = now;
+      return n * P;
+    }
+    if (now - st.last < interval - 2) return 0;
+    st.last = now - st.last < interval * 2 ? st.last + interval : now;
+    return interval;
   }
 
   // Largest power-of-two fraction (1, 1/2, 1/4, 1/8) that is still >= x. Buffers sized this way sample
@@ -83,6 +156,77 @@
     }
     return false;
   }
+
+  // Does a vertex shader move the quad (gl_Position other than the plain transform)? Each output pixel of
+  // such a pass then shows the image from somewhere else, as with a resampling one.
+  function movesGeometry(vs) {
+    const v = vs.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const re = /\bgl_Position\s*=\s*([^;]+);/g;
+    let m;
+    while ((m = re.exec(v))) {
+      const rhs = m[1].replace(/\s+/g, '');
+      if (!/^mul\(vec4\(a_Position(\.xyz)?,1(\.0)?\),g_ModelViewProjectionMatrix\)$/.test(rhs)
+        && !/^g_ModelViewProjectionMatrix\*vec4\(a_Position(\.xyz)?,1(\.0)?\)$/.test(rhs)
+        && !/^vec4\(a_Position(\.xyz)?,1(\.0)?\)$/.test(rhs)) return true;
+    }
+    return false;
+  }
+
+  // Built-in WE effects whose reach is known from their shader source (assets/effects/*/shaders):
+  //   reach: how far (layer UV, per axis) a pass reads the previous image from its own pixel (Infinity = unknown);
+  //   mask: textures that bound the pixels the pass can change ([{ slot, mode, grow }], all of them apply;
+  //         mode 'mask': where it is not 0, 'inv': where it is not 1, 'flow': where a flow map is not
+  //         neutral), or null when it can change any pixel.
+  const fxNum = (p, u, d) => { const v = p.values[u]; return v && v.length && Number.isFinite(Number(v[0])) ? Number(v[0]) : d; };
+  const sq = (x) => x * x;
+  const REGION_FX = {
+    // out = mix(in(uv), in(uv + o), mask(uv + o)), o = shake * amp^2 * flow(uv) with flow = (map - 0.498) * 2
+    // (|shake| <= 1 without audio, |flow| <= 1.004): nothing moves where the flow map is neutral grey.
+    shake: {
+      reach: (p, d) => (d.AUDIOPROCESSING ? Infinity : 1.01 * sq(fxNum(p, 'g_Amp', 0.1))),
+      mask: (p, d) => [{ slot: 1, mode: 'flow', grow: 0 }].concat(d.MASK && !d.AUDIOPROCESSING ? [{ slot: 3, mode: 'mask', grow: 1.01 * sq(fxNum(p, 'g_Amp', 0.1)) }] : []),
+    },
+    // uv += unit normal * strength^2 * mask; the specular highlight is added outside the mask too.
+    waterripple: {
+      reach: (p) => 1.01 * sq(fxNum(p, 'g_Strength', 0.1)),
+      mask: (p, d) => (d.MASK && !d.SPECULAR ? [{ slot: 1, mode: 'mask', grow: 0 }] : null),
+    },
+    // uv += wave (|wave| <= 1) * unit perpendicular * strength^2 * mask.
+    waterwaves: {
+      reach: (p) => 1.01 * sq(fxNum(p, 'g_Strength', 0.1)),
+      mask: (p, d) => (d.MASK ? [{ slot: 1, mode: 'mask', grow: 0 }] : null),
+    },
+    // MODE 0: uv += rotate(1/a, a) * (4 sines) * strength^2 * 0.005 * mask; MODE 1 moves the quad instead.
+    foliagesway: {
+      reach: (p, d, w, h) => {
+        if (d.MODE) return Infinity;
+        const a = Math.max(1e-3, (w / Math.max(1, h)) * fxNum(p, 'g_Ratio', 0.3));
+        return 1.01 * 4 * 0.005 * sq(fxNum(p, 'g_Strength', 0.4)) * Math.hypot(1 / a, a);
+      },
+      mask: (p, d) => (!d.MODE && d.MASK ? [{ slot: 1, mode: 'mask', grow: 0 }] : null),
+    },
+    // alpha *= mask * userAlpha: with userAlpha 1, only pixels where the mask is below 1 change.
+    opacity: {
+      reach: () => 0,
+      mask: (p, d) => (d.MASK && fxNum(p, 'g_UserAlpha', 1) === 1 ? [{ slot: 1, mode: 'inv', grow: 0 }] : null),
+    },
+  };
+
+  // UV rectangles [u0, v0, u1, v1] (v down from the top of the layer); null = the whole buffer.
+  const rectGrow = (r, gu, gv) => (r ? [Math.max(0, r[0] - gu), Math.max(0, r[1] - gv), Math.min(1, r[2] + gu), Math.min(1, r[3] + gv)] : null);
+  const rectEmpty = (r) => !!r && (r[2] <= r[0] || r[3] <= r[1]);
+  const rectIsect = (a, b) => {
+    if (!a) return b; if (!b) return a;
+    const r = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+    return rectEmpty(r) ? [0, 0, 0, 0] : r;
+  };
+  const rectUnion = (a, b) => {
+    if (!a || !b) return null;
+    if (rectEmpty(a)) return b; if (rectEmpty(b)) return a;
+    return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+  };
+  const rectFull = (r) => !r || (r[0] <= 0 && r[1] <= 0 && r[2] >= 1 && r[3] >= 1);
+  const rectSame = (a, b) => (!a && !b) || (!!a && !!b && a.every((x, i) => Math.abs(x - b[i]) < 1e-6));
 
   // ------------------------------------------------------------------ TEX parsing
   function parseTex(buf) {
@@ -188,6 +332,10 @@
       this.muted = false;
       this.textures = new Map();
       this.pool = new Map();
+      // Test switches for exactness checks: noRegion computes every pixel of every pass and clears every
+      // target (rendering before region planning); forceClear only brings the clears back.
+      this.noRegion = false;
+      this.forceClear = false;
       this.programs = new Map();
       this.layers = [];
       this.sounds = [];
@@ -341,11 +489,21 @@
       for (const ext of ['png', 'jpg', 'jpeg']) {
         buf = await this.fetchBuf(`materials/${clean}.${ext}`);
         if (buf) {
-          const probe = await createImageBitmap(new Blob([buf]));
-          const ow = probe.width; const oh = probe.height;
-          probe.close();
-          const bmp = await this.decodeImage(buf, ow, oh);
+          // Images that need no shrinking (the usual case) are decoded once: the header gives their size.
+          // Otherwise a first decode gives the exact (EXIF-rotated) size to shrink from.
+          const dims = imageSize(new Uint8Array(buf));
+          let ow; let oh; let bmp;
+          if (dims && this.decodeScaleFor(dims[0], dims[1]) === 1) {
+            bmp = await this.decodeImage(buf, dims[0], dims[1]);
+            ow = bmp.width; oh = bmp.height;
+          } else {
+            const probe = await createImageBitmap(new Blob([buf]));
+            ow = probe.width; oh = probe.height;
+            probe.close();
+            bmp = await this.decodeImage(buf, ow, oh);
+          }
           const out = this.uploadBitmap(bmp, bmp.width, bmp.height, false, bmp.width, bmp.height, true);
+          bmp.close();
           Object.assign(out, { tw: ow, th: oh, iw: ow, ih: oh });
           return out;
         }
@@ -371,18 +529,44 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     }
 
+    // Makes the bound texture allocate its GPU storage now (attaching it to a framebuffer does), so the
+    // uploads that follow are written straight into it. Data uploaded into a texture that has no storage yet
+    // stays in the GPU process as a CPU-side copy (ANGLE's staging images) for as long as the texture lives:
+    // measured on 4K images, about 1.1x their size of resident memory.
+    realize(tex) {
+      const gl = this.gl;
+      if (!this.scratchFb) this.scratchFb = gl.createFramebuffer();
+      const prev = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.scratchFb);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, prev);
+    }
+
+    // How many leading levels of a TEX mip chain have the standard sizes (level m = size >> m, at least 1).
+    // A level of any other size would leave the texture incomplete, and immutable storage needs them.
+    chainLevels(mip, chain) {
+      let n = 1;
+      if (chain) {
+        for (let m = 1; m < chain.length; m++) {
+          const c = chain[m];
+          if (!c || c.w !== Math.max(1, mip.w >> m) || c.h !== Math.max(1, mip.h >> m)) break;
+          n++;
+        }
+      }
+      return n;
+    }
+
     // Uploads `src` (w x h) at the top-left of an allocW x allocH texture. `mips`: build mip levels
     // (WE samples a TEX file's own levels with trilinear filtering, and none when the file has one level).
     uploadBitmap(src, w, h, clamp, allocW = w, allocH = h, mips = true) {
       const gl = this.gl;
       const tex = this.newTex(clamp);
-      if (allocW !== w || allocH !== h) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, allocW, allocH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-      }
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, allocW, allocH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.realize(tex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
       if (mips) this.mipmap();
+      gl.flush();
       return { tex, w: allocW, h: allocH, tw: allocW, th: allocH, iw: w, ih: h, uvW: w / allocW, uvH: h / allocH };
     }
 
@@ -423,6 +607,7 @@
         const bmp = await this.decodeImage(data, mip.w, mip.h);
         const k = bmp.width / mip.w;
         out = this.uploadBitmap(bmp, bmp.width, bmp.height, clamp, Math.max(bmp.width, Math.round(tw * k)), Math.max(bmp.height, Math.round(th * k)), t.images[0].length > 1);
+        bmp.close();
         Object.assign(out, { tw, th, iw: t.iw, ih: t.ih });
       } else {
         const tex = this.uploadRaw(t, mip, data, clamp, t.images[0]);
@@ -447,6 +632,7 @@
         out.nearest = true;
       }
       out.format = t.format;
+      out.clamp = clamp;
       if (t.frames && t.frames.length) {
         out.frames = t.frames;
         out.duration = t.frames.reduce((sum, fr) => sum + fr.time, 0);
@@ -469,16 +655,31 @@
         if (fmt === 0 || fmt === 8 || fmt === 9) {
           const ifmt = fmt === 0 ? gl.RGBA : fmt === 8 ? gl.RG8 : gl.LUMINANCE;
           const efmt = fmt === 0 ? gl.RGBA : fmt === 8 ? gl.RG : gl.LUMINANCE;
-          gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, mip.w, mip.h, 0, efmt, gl.UNSIGNED_BYTE, data);
-          // The file's own smaller levels, exactly as WE samples them.
-          gl.getError();
           let top = 0;
-          for (let m = 1; m < levels; m++) {
-            const c = chain[m];
-            if (!c || !c.w || !c.h) break;
-            gl.texImage2D(gl.TEXTURE_2D, m, ifmt, c.w, c.h, 0, efmt, gl.UNSIGNED_BYTE, c.compressed ? lz4(c.data, c.rawSize) : c.data);
-            if (gl.getError() !== gl.NO_ERROR) break;
-            top = m;
+          if (fmt !== 9) {
+            // The file's own smaller levels, exactly as WE samples them. All levels are defined empty and the
+            // storage allocated before the data goes in (see realize()).
+            const n = this.chainLevels(mip, chain);
+            for (let m = 0; m < n; m++) gl.texImage2D(gl.TEXTURE_2D, m, ifmt, Math.max(1, mip.w >> m), Math.max(1, mip.h >> m), 0, efmt, gl.UNSIGNED_BYTE, null);
+            this.realize(tex);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, mip.w, mip.h, efmt, gl.UNSIGNED_BYTE, data);
+            gl.getError();
+            for (let m = 1; m < n; m++) {
+              const c = chain[m];
+              gl.texSubImage2D(gl.TEXTURE_2D, m, 0, 0, c.w, c.h, efmt, gl.UNSIGNED_BYTE, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+              if (gl.getError() !== gl.NO_ERROR) break;
+              top = m;
+            }
+          } else {
+            gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, mip.w, mip.h, 0, efmt, gl.UNSIGNED_BYTE, data);
+            gl.getError();
+            for (let m = 1; m < levels; m++) {
+              const c = chain[m];
+              if (!c || !c.w || !c.h) break;
+              gl.texImage2D(gl.TEXTURE_2D, m, ifmt, c.w, c.h, 0, efmt, gl.UNSIGNED_BYTE, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+              if (gl.getError() !== gl.NO_ERROR) break;
+              top = m;
+            }
           }
           if (top > 0) {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, top);
@@ -487,16 +688,32 @@
         } else if (fmt === 4 || fmt === 6 || fmt === 7) {
           if (!this.s3tc) throw new Error('DXT não suportado pela GPU');
           const internal = fmt === 4 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT : fmt === 6 ? this.s3tc.COMPRESSED_RGBA_S3TC_DXT3_EXT : this.s3tc.COMPRESSED_RGBA_S3TC_DXT1_EXT;
-          gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internal, mip.w, mip.h, 0, data);
-          // The file's own smaller levels (compressed GPU textures cannot generate them).
-          gl.getError();
+          // The file's own smaller levels (compressed GPU textures cannot generate them), in immutable storage
+          // of exactly those levels: built level by level, the texture gets storage for a whole mip chain, and
+          // the GPU process holds about half the image's size more for single-level images (measured).
+          const n = this.chainLevels(mip, chain);
           let top = 0;
-          for (let m = 1; m < levels; m++) {
-            const c = chain[m];
-            if (!c || !c.w || !c.h) break;
-            gl.compressedTexImage2D(gl.TEXTURE_2D, m, internal, c.w, c.h, 0, c.compressed ? lz4(c.data, c.rawSize) : c.data);
-            if (gl.getError() !== gl.NO_ERROR) break;
-            top = m;
+          gl.getError();
+          gl.texStorage2D(gl.TEXTURE_2D, n, internal, mip.w, mip.h);
+          if (gl.getError() === gl.NO_ERROR) {
+            gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, mip.w, mip.h, internal, data);
+            gl.getError();
+            for (let m = 1; m < n; m++) {
+              const c = chain[m];
+              gl.compressedTexSubImage2D(gl.TEXTURE_2D, m, 0, 0, c.w, c.h, internal, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+              if (gl.getError() !== gl.NO_ERROR) break;
+              top = m;
+            }
+          } else {
+            gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internal, mip.w, mip.h, 0, data);
+            gl.getError();
+            for (let m = 1; m < levels; m++) {
+              const c = chain[m];
+              if (!c || !c.w || !c.h) break;
+              gl.compressedTexImage2D(gl.TEXTURE_2D, m, internal, c.w, c.h, 0, c.compressed ? lz4(c.data, c.rawSize) : c.data);
+              if (gl.getError() !== gl.NO_ERROR) break;
+              top = m;
+            }
           }
           if (top > 0) {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, top);
@@ -505,6 +722,10 @@
         } else {
           throw new Error(`formato ${fmt} não suportado`);
         }
+        // Submitted at once, the upload's staging memory is reused by the next one; uploads queued without a
+        // flush each keep their own (measured: 4 large DXT images in a row cost the GPU process 2.1x their
+        // size, flushed one by one 1.3x).
+        gl.flush();
         return tex;
       }
     }
@@ -968,6 +1189,7 @@
         const vsRaw = await this.shaderSource(`shaders/${shaderName}.vert`);
         const fsRaw = await this.shaderSource(`shaders/${shaderName}.frag`);
         if (vsRaw == null || fsRaw == null) throw new Error(`shader ${shaderName} não encontrado`);
+        const fxKey = await this.builtinFx(shaderName, vsRaw, fsRaw);
         // Translation + compiler-guided repair (shader-compat.js).
         try {
           const r = window.WeShaderCompat.buildProgram(this.gl, vsRaw, fsRaw, defines);
@@ -975,6 +1197,9 @@
           // Shaders that write a_Position straight to gl_Position expect normalized coordinates.
           r.program.__ndc = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(vsRaw);
           r.program.__resamples = resamplesImage(vsRaw, fsRaw);
+          r.program.__moves = movesGeometry(vsRaw);
+          r.program.__discards = /\bdiscard\b/.test(fsRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, ''));
+          r.program.__fx = fxKey;
           return r.program;
         } catch (err) {
           // Too many varyings for this GPU (WebGL limit): fall back to the effect's own lower
@@ -990,6 +1215,9 @@
                 warn(`efeito ${shaderName}: ${combo} reduzido de ${curVal} para ${v} (limite da GPU)`);
                 r.program.__ndc = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(vsRaw);
                 r.program.__resamples = resamplesImage(vsRaw, fsRaw);
+                r.program.__moves = movesGeometry(vsRaw);
+                r.program.__discards = /\bdiscard\b/.test(fsRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, ''));
+                r.program.__fx = fxKey;
                 return r.program;
               } catch { /* try a smaller value */ }
             }
@@ -1502,7 +1730,7 @@
       for (const bd of opts.bind || []) textures[bd.index] = bd.name;
       if (textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.needsSceneCopy = true;
       if ((defines.AUDIOPROCESSING | 0) > 0) this.wantsAudio = true;
-      return { program, values, matNames, anims: anims.length ? anims : null, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase() };
+      return { program, values, matNames, anims: anims.length ? anims : null, textures, target: null, blending: String(mp.blending || 'normal').toLowerCase(), defines };
     }
 
     async loadEffect(inst, owner) {
@@ -2011,7 +2239,7 @@
           if (l.kind === 'particle') this.drawParticles(l);
           else if (l.kind === 'model') { if (!modelsDone) { modelsDone = true; this.drawModels3D(time); } }
           else this.drawLayer(l, time);
-        } catch (err) { warn('camada', l.name, err.message); l.visible = false; }
+        } catch (err) { warn('camada', l.name, err.message); l.visible = false; this.passClip = null; this.gl.disable(this.gl.SCISSOR_TEST); }
       }
 
       // Present: scene FBO (row 0 = bottom, GL style) to the canvas.
@@ -2151,23 +2379,58 @@
         this.fxScale = w / Math.max(1, Math.min(4096, Math.round(texW)));
         // Layers are drawn one at a time, so they share pooled work buffers.
         this.borrowed = [];
-        const fa = this.acquire(w, h);
-        const fb = this.acquire(w, h);
-        gl.disable(gl.BLEND);
-        this.target(fa);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
+        // Only what can reach the screen is computed (regionPlan): each pass is clipped to the visible part
+        // of the layer, grown by how far the passes after it read from. Chains that start with mask-limited
+        // effects keep two buffers of their own holding the untouched image outside the masks, so each frame
+        // only redoes the masked part. The picture is the same as computing every pixel.
+        const plan = this.regionPlan(l, effects, srcTex, corners, w, h, prepareOnly);
+        const clip = (r) => this.clipPx(r, w, h);
         // The base pass reads one mip level: the smallest that is still at least the buffer's size (level 0
         // down to half size). That is a plain bilinear downscale, as crisp as WE's full-size buffer shown
         // smaller; trilinear filtering would blend in the next, blurrier level.
         const pin = srcTex !== this.sceneCopy && srcTex.tex ? srcTex.tex : null;
-        if (pin) this.lodClamp(pin, Math.max(0, Math.floor(Math.log2(Math.max(1, texW) / w) + 1e-3)));
+        const level = pin ? Math.max(0, Math.floor(Math.log2(Math.max(1, texW) / w) + 1e-3)) : 0;
         // Like WE, colour and opacity belong to the base pass: effects see the tinted layer
         // (a black solid layer with a generator effect must not end up black).
-        let cur = fa;
-        let other = fb;
-        if (l.basePass) {
+        const drawBase = (dst, rect) => {
+          gl.disable(gl.BLEND);
+          this.target(dst);
+          if (rect) { gl.enable(gl.SCISSOR_TEST); gl.scissor(rect[0], rect[1], rect[2], rect[3]); }
+          if (this.noRegion || this.forceClear) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); } // the quad covers it all
+          if (pin) this.lodClamp(pin, level);
+          this.drawBasic(srcTex.tex, color, srcTex.format);
+          this.fullQuad(uv[0], uv[1], uv[2], uv[3]);
+          if (pin) this.lodClamp(pin, null);
+          if (rect) gl.disable(gl.SCISSOR_TEST);
+        };
+        const kept = plan && plan.prefix ? this.keptBuffers(l, w, h) : null;
+        if (!kept && l.kept) this.dropKept(l);
+        let cur;
+        let other;
+        if (kept) {
+          // Outside the masks both buffers hold the base image; redraw it all when it changed, the old and
+          // new mask area when the masks moved, and otherwise the masked area only.
+          const sig = this.texId(srcTex) + '|' + uv.join(',') + '|' + color.join(',') + '|' + (srcTex.format | 0) + '|' + level;
+          if (kept.sig !== sig) { drawBase(kept.A, null); drawBase(kept.B, null); }
+          else {
+            if (!rectSame(kept.M, plan.M)) { const u = clip(rectUnion(kept.M, plan.M)); drawBase(kept.A, u); drawBase(kept.B, u); }
+            drawBase(kept.A, clip(rectIsect(plan.M, plan.need[0])));
+          }
+          kept.sig = sig; kept.M = plan.M;
+          cur = kept.A; other = kept.B;
+          tinted = true;
+        } else if (l.basePass) {
+          const fa = this.acquire(w, h);
+          const fb = this.acquire(w, h);
+          gl.disable(gl.BLEND);
+          this.target(fa);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          if (pin) this.lodClamp(pin, level);
+          cur = fa; other = fb;
+          this.passClip = plan ? clip(plan.need[0]) : null;
           const res = this.runPass({ fbos: {}, name: 'material' }, l.basePass, fa, fb, time, w, h);
+          this.passClip = null;
           if (res === fb) { cur = fb; other = fa; }
           if (l.basePass.flipV) {
             // Screen-space shaders place their own geometry (NDC from uv): flip into the layer's row-0-top convention.
@@ -2177,18 +2440,30 @@
             this.fullQuad(0, 1, 1, 0);
             const tmp = cur; cur = other; other = tmp;
           }
+          if (pin) this.lodClamp(pin, null);
         } else {
-          this.drawBasic(srcTex.tex, color, srcTex.format);
+          cur = this.acquire(w, h);
+          other = this.acquire(w, h);
+          drawBase(cur, plan ? clip(plan.need[0]) : null);
           tinted = true;
-          this.fullQuad(uv[0], uv[1], uv[2], uv[3]);
         }
-        if (pin) this.lodClamp(pin, null);
+        // The mask-limited passes work in the layer's own buffers; the rest in pooled ones.
+        const P = kept ? plan.prefix : 0;
+        let i = 0;
         for (const e of effects) {
           for (const p of e.passes) {
+            if (P && i === P) other = this.acquire(w, h);
+            this.passClip = plan ? clip(i < P ? rectIsect(plan.M, plan.need[i + 1]) : plan.need[i + 1]) : null;
             const res = this.runPass(e, p, cur, other, time, w, h);
-            if (res === other) { other = cur; cur = res; }
+            if (res === other) {
+              const prev = cur;
+              cur = res;
+              other = P && i >= P && (prev === kept.A || prev === kept.B) ? this.acquire(w, h) : prev;
+            }
+            i++;
           }
         }
+        this.passClip = null;
         outTex = cur.tex;
         outFormat = 0;
         uv = [0, 0, 1, 1];
@@ -2232,6 +2507,204 @@
       }
       if (this.borrowed) { for (const b of this.borrowed) this.release(b); this.borrowed = null; }
       for (const e of l.effects) for (const spec of Object.values(e.fbos)) spec.f = null;
+    }
+
+    /**
+     * Which part of each pass of a layer's effect chain can reach the screen. Returns null (compute
+     * everything) or { need, prefix, M }:
+     *   need[0] = region of the base image, need[i + 1] = region of pass i (UV rects, null = whole buffer):
+     *     the visible part of the layer, grown backwards by how far each later pass reads from its own pixel;
+     *   prefix = number of leading mask-limited passes, M = the area they can change (union of their masks).
+     */
+    regionPlan(l, effects, srcTex, corners, w, h, prepareOnly) {
+      if (this.noRegion || prepareOnly || l.keepComposite || this.is3D || !corners || corners.length !== 4) return null;
+      if (l.basePass && l.basePass.flipV) return null;
+      // Buffer UV (u right, v down) -> NDC: tl + u (tr - tl) + v (bl - tl) (corners: bl, br, tl, tr).
+      const [bl, br, tl, tr] = corners;
+      const ex = tr[0] - tl[0]; const ey = tr[1] - tl[1]; const fx = bl[0] - tl[0]; const fy = bl[1] - tl[1];
+      const det = ex * fy - ey * fx;
+      const size = Math.abs(ex) + Math.abs(ey) + Math.abs(fx) + Math.abs(fy);
+      if (!(Math.abs(det) > 1e-12) || Math.abs(tl[0] + br[0] - tr[0] - bl[0]) + Math.abs(tl[1] + br[1] - tr[1] - bl[1]) > 1e-4 * size) return null;
+      const toUv = (x, y) => { const dx = x - tl[0]; const dy = y - tl[1]; return [(dx * fy - dy * fx) / det, (ex * dy - ey * dx) / det]; };
+      // The screen in layer UV, clipped to the layer (Sutherland-Hodgman against the unit square).
+      let poly = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => toUv(x, y));
+      for (const [axis, lim, keepAbove] of [[0, 0, true], [0, 1, false], [1, 0, true], [1, 1, false]]) {
+        const out = [];
+        const inside = (q) => (keepAbove ? q[axis] >= lim : q[axis] <= lim);
+        for (let k = 0; k < poly.length; k++) {
+          const a = poly[k]; const b = poly[(k + 1) % poly.length];
+          const ia = inside(a); const ib = inside(b);
+          if (ia) out.push(a);
+          if (ia !== ib) { const t = (lim - a[axis]) / (b[axis] - a[axis]); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); }
+        }
+        poly = out;
+        if (!poly.length) break;
+      }
+      let vis = [0, 0, 0, 0];
+      if (poly.length) {
+        vis = [Math.min(...poly.map((q) => q[0])), Math.min(...poly.map((q) => q[1])), Math.max(...poly.map((q) => q[0])), Math.max(...poly.map((q) => q[1]))];
+        vis = rectGrow(vis, 2 / w, 2 / h); // bilinear filtering when the result is drawn
+      }
+      const flat = [];
+      for (const e of effects) {
+        const multi = e.passes.length > 1 || Object.keys(e.fbos || {}).length > 0;
+        for (const p of e.passes) flat.push({ p, multi });
+      }
+      const need = new Array(flat.length + 1);
+      let r = rectFull(vis) ? null : vis;
+      for (let i = flat.length - 1; i >= 0; i--) {
+        need[i + 1] = r;
+        const reach = this.passReach(flat[i].p, flat[i].multi, w, h);
+        if (r && rectEmpty(r)) continue; // nothing of this layer is on screen
+        r = !r || !Number.isFinite(reach) ? null : rectGrow(r, reach + 2 / w, reach + 2 / h);
+        if (rectFull(r)) r = null;
+      }
+      need[0] = r;
+      // Leading mask-limited passes (static image layers only: the kept buffers hold the base image).
+      let prefix = 0;
+      let M = [0, 0, 0, 0];
+      const staticBase = !l.basePass && !l.puppet && l.kind === 'image' && srcTex !== this.sceneCopy && srcTex.tex && !(l.tex.frames && l.tex.frames.length > 1)
+        && !this.videos.some((v) => v === srcTex || v.tex === srcTex.tex);
+      if (staticBase && !rectEmpty(vis)) {
+        for (const { p, multi } of flat) {
+          const fx = !multi && !p.copy && p.program && p.program.__fx ? REGION_FX[p.program.__fx] : null;
+          const specs = fx && fx.mask(p, p.defines || {});
+          if (!specs || !specs.length) break;
+          // The pass changes nothing outside the intersection of its bounding textures (each grown).
+          let b = null;
+          for (const k of specs) {
+            const mt = Number.isFinite(k.grow) ? p.textures[k.slot] : null;
+            const mb = mt && typeof mt === 'object' && mt.tex ? this.maskBounds(mt, k.mode) : null;
+            if (!mb) { b = undefined; break; }
+            const g = rectEmpty(mb) ? mb : rectGrow(mb, k.grow + 2 / w, k.grow + 2 / h);
+            b = b ? rectIsect(b, g) : g;
+          }
+          if (!b) break;
+          if (!rectEmpty(b)) M = rectUnion(M, b);
+          prefix++;
+        }
+        if (prefix && !rectEmpty(M) && (M[2] - M[0]) * (M[3] - M[1]) > 0.7) prefix = 0;
+      }
+      return { need, prefix, M };
+    }
+
+    // How far (layer UV, per axis) a pass reads the previous image from its own pixel; Infinity = unknown.
+    passReach(p, multi, w, h) {
+      if (multi || p.copy || !p.program) return Infinity;
+      if (p.textures.some((t, slot) => slot > 0 && isPrev(t))) return Infinity;
+      const fx = p.program.__fx && REGION_FX[p.program.__fx];
+      if (fx) return fx.reach(p, p.defines || {}, w, h);
+      return p.program.__resamples || p.program.__moves ? Infinity : 0;
+    }
+
+    // UV rect -> scissor box [x, y, w, h] in a w x h buffer (null = the whole buffer).
+    clipPx(r, w, h) {
+      if (rectFull(r)) return null;
+      if (rectEmpty(r)) return [0, 0, 0, 0];
+      const x0 = Math.max(0, Math.floor(r[0] * w)); const y0 = Math.max(0, Math.floor(r[1] * h));
+      const x1 = Math.min(w, Math.ceil(r[2] * w)); const y1 = Math.min(h, Math.ceil(r[3] * h));
+      return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+    }
+
+    keptBuffers(l, w, h) {
+      if (!l.kept || l.kept.w !== w || l.kept.h !== h) {
+        this.dropKept(l);
+        l.kept = { A: this.fbo(w, h), B: this.fbo(w, h), w, h, sig: null, M: null };
+      }
+      return l.kept;
+    }
+
+    dropKept(l) {
+      if (!l.kept) return;
+      this.freeFbo(l.kept.A);
+      this.freeFbo(l.kept.B);
+      l.kept = null;
+    }
+
+    texId(t) {
+      if (!t.__rid) t.__rid = (this.ridSeq = (this.ridSeq || 0) + 1);
+      return t.__rid;
+    }
+
+    /**
+     * Where a mask texture is not zero (mode 'inv': not one; 'flow': a flow map is not neutral grey), as a
+     * UV rect over its image, grown by one cell of a 64x64 grid for filtering; [0, 0, 0, 0] when nowhere.
+     * Read back once per texture and mode; null if unreadable.
+     */
+    maskBounds(t, mode) {
+      const key = '__bounds_' + mode;
+      if (t[key] !== undefined) return t[key];
+      const gl = this.gl;
+      const N = 64;
+      let res = null;
+      let f = null;
+      try {
+        if (!this.boundsProg) {
+          this.boundsProg = this.compile(
+            '#version 300 es\nin vec3 a_Position; void main(){ gl_Position = vec4(a_Position, 1.0); }',
+            '#version 300 es\nprecision highp float; precision highp int; uniform highp sampler2D s; uniform ivec2 block; uniform ivec2 size; uniform int inv; out vec4 o;\n'
+            + 'void main(){ ivec2 c = ivec2(gl_FragCoord.xy) * block; float m = 0.0;\n'
+            + '  for (int y = 0; y < block.y; y++) { for (int x = 0; x < block.x; x++) { ivec2 q = c + ivec2(x, y);\n'
+            + '    if (q.x < size.x && q.y < size.y) { vec4 v = texelFetch(s, q, 0);\n'
+            + '      m = max(m, inv == 2 ? (max(abs(v.r - 0.498), abs(v.g - 0.498)) > 0.001 ? 1.0 : 0.0) : inv == 1 ? 1.0 - v.r : v.r); } } }\n'
+            + '  o = vec4(m > 0.0 ? 1.0 : 0.0, 0.0, 0.0, 1.0); }');
+          const U = (n) => gl.getUniformLocation(this.boundsProg, n);
+          this.boundsU = { s: U('s'), block: U('block'), size: U('size'), inv: U('inv') };
+        }
+        const rw = Math.max(1, Math.round((t.uvW || 1) * t.w));
+        const rh = Math.max(1, Math.round((t.uvH || 1) * t.h));
+        const bw = Math.ceil(rw / N); const bh = Math.ceil(rh / N);
+        f = this.fbo(N, N);
+        gl.disable(gl.BLEND);
+        this.target(f);
+        gl.useProgram(this.boundsProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, t.tex);
+        gl.uniform1i(this.boundsU.s, 0);
+        gl.uniform2i(this.boundsU.block, bw, bh);
+        gl.uniform2i(this.boundsU.size, rw, rh);
+        gl.uniform1i(this.boundsU.inv, mode === 'flow' ? 2 : mode === 'inv' ? 1 : 0);
+        this.quad([[-1, -1], [1, -1], [-1, 1], [1, 1]], [[0, 0], [1, 0], [0, 1], [1, 1]]);
+        const px = new Uint8Array(N * N * 4);
+        gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        // Cell (x, y) covers texels [x*bw, (x+1)*bw) x [y*bh, (y+1)*bh) of the image (y = row from the top).
+        let x0 = N; let y0 = N; let x1 = -1; let y1 = -1;
+        for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+          if (px[(y * N + x) * 4] > 127) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        }
+        if (x1 < 0) res = [0, 0, 0, 0];
+        else {
+          let u0 = (x0 - 1) * bw / rw; let u1 = (x1 + 2) * bw / rw;
+          let v0 = (y0 - 1) * bh / rh; let v1 = (y1 + 2) * bh / rh;
+          // A repeating mask filters across its edges: a border touched on one side reaches the other.
+          if (!t.clamp) {
+            if (x0 === 0 || (x1 + 1) * bw >= rw) { u0 = 0; u1 = 1; }
+            if (y0 === 0 || (y1 + 1) * bh >= rh) { v0 = 0; v1 = 1; }
+          }
+          res = [Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1)];
+        }
+      } catch (err) {
+        warn('máscara', err.message);
+        res = null;
+      }
+      if (f) this.freeFbo(f);
+      this.target(this.sceneFbo);
+      t[key] = res;
+      return res;
+    }
+
+    // Name of a built-in effect with a known reach (REGION_FX) when the shader is that effect or a copy
+    // of it with the same source (workshop effects often bundle one), else null.
+    async builtinFx(shaderName, vs, fs) {
+      const base = String(shaderName).split('/').pop().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(REGION_FX, base)) return null;
+      if (shaderName === 'effects/' + base) return base;
+      try {
+        const bv = await this.shaderSource(`shaders/effects/${base}.vert`);
+        const bf = await this.shaderSource(`shaders/effects/${base}.frag`);
+        const norm = (t) => String(t || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '').replace(/\s+/g, '');
+        return bv != null && bf != null && norm(bv) === norm(vs) && norm(bf) === norm(fs) ? base : null;
+      } catch { return null; }
     }
 
     acquire(w, h) {
@@ -2289,8 +2762,16 @@
       if (this.sceneCopy && p.textures.some((t) => typeof t === 'string' && /^_rt_fullframebuffer/i.test(t))) this.copyScene();
       gl.disable(gl.BLEND);
       this.target(out);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      // Planned region (drawLayer): only buffers in the layer's own pixel grid are clipped.
+      const clipRect = this.passClip && out.w === w && out.h === h ? this.passClip : null;
+      if (clipRect) { gl.enable(gl.SCISSOR_TEST); gl.scissor(clipRect[0], clipRect[1], clipRect[2], clipRect[3]); }
+      // The quad covers the whole target with blending off, so a pass overwrites every pixel and needs no
+      // clear (a cleared target that is sampled next can cost the GPU an extra pass over it). Only passes
+      // that move the quad or discard pixels leave some untouched.
+      if (this.noRegion || this.forceClear || prog.__moves || prog.__discards !== false) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       gl.useProgram(prog);
 
       // Bind textures.
@@ -2366,6 +2847,7 @@
         gl.readPixels(Math.floor(out.w / 2), Math.floor(out.h / 2), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
         console.log('[pass]', e.name, p.target || '(ping-pong)', `${out.w}x${out.h}`, 'center rgba', [...px].join(','), 'tex', p.textures.map((x) => (typeof x === 'string' ? x : x ? 'tex' : '-')).join('|'));
       }
+      if (clipRect) gl.disable(gl.SCISSOR_TEST);
       return out;
     }
 
@@ -2398,15 +2880,13 @@
         const cap = this.fpsCap || 0;
         const fps = this.fps > 0 ? (cap ? Math.min(this.fps, cap) : this.fps) : cap;
         const interval = fps > 0 ? 1000 / fps : 0;
-        // The frame clock advances by whole intervals (it does not snap to the late vsync), so the
-        // requested rate holds on monitors whose refresh is not a multiple of it (30 fps at 77-87 Hz).
-        if (!interval || now - this.last >= interval - 2) {
-          this.last = interval && now - this.last < interval * 2 ? this.last + interval : now;
+        const budget = pace(this, now, interval);
+        if (budget) {
           const t0 = performance.now();
           const q = this.beginGpuTimer();
           try { this.render(now); } catch (err) { warn('render', err.stack); }
           this.endGpuTimer(q);
-          this.adapt(performance.now() - t0, interval || 16.7);
+          this.adapt(performance.now() - t0, budget);
         }
         if (this.isAnimated) this.raf = requestAnimationFrame(loop);
       };
@@ -2542,8 +3022,9 @@
       this.destroyed = true;
       cancelAnimationFrame(this.raf);
       if (this.scripts) this.scripts.destroy();
-      for (const s of this.sounds) { s.el.pause(); s.el.src = ''; }
-      for (const v of this.videos) { v.video.pause(); URL.revokeObjectURL(v.video.src); }
+      // Media elements hold their decoders until collected unless their source is removed.
+      for (const s of this.sounds) { s.el.pause(); s.el.removeAttribute('src'); s.el.load(); }
+      for (const v of this.videos) { v.video.pause(); URL.revokeObjectURL(v.video.src); v.video.removeAttribute('src'); v.video.load(); }
       const lose = this.gl && this.gl.getExtension('WEBGL_lose_context');
       if (lose) lose.loseContext();
     }

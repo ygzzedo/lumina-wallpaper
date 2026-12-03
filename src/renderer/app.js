@@ -353,6 +353,7 @@ function renderGrid() {
   $('#libCount').textContent = t('lib.count', { n: list.length });
   if (!list.length) {
     grid.innerHTML = '';
+    grid.__html = '';
     empty.hidden = false;
     const filtered = ui.query || ui.type !== 'all' || ui.source !== 'all' || ui.tag || ui.inUseOnly;
     empty.innerHTML = filtered
@@ -361,7 +362,12 @@ function renderGrid() {
     return;
   }
   empty.hidden = true;
-  grid.innerHTML = list.map(cardHtml).join('');
+  // Every state push re-renders the page. An unchanged grid keeps its nodes (decoded thumbnails, the
+  // animated preview under the pointer) instead of rebuilding every card.
+  const html = list.map(cardHtml).join('');
+  if (grid.__html === html) return;
+  grid.__html = html;
+  grid.innerHTML = html;
   observeStills(grid);
 }
 

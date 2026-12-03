@@ -207,7 +207,7 @@ function createWall(display, wallpaperId) {
   const entry = { win, wallpaperId, phys: display.phys, host: null, ready: false, state: { paused: false, muted: false } };
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-  if (process.env.LUMINA_SNAPSHOT) win.webContents.on('console-message', (e, ...args) => console.log('[wall]', e.message ?? args[1]));
+  if (process.env.LUMINA_SNAPSHOT || process.env.LUMINA_WALL_LOG) win.webContents.on('console-message', (e, ...args) => console.log('[wall]', e.message ?? args[1]));
   if (process.env.LUMINA_PASS_DEBUG) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript('window.__luminaPassDebug = true'));
   if (process.env.LUMINA_WALL_JS) win.webContents.on('dom-ready', () => win.webContents.executeJavaScript(process.env.LUMINA_WALL_JS));
   // A crashed wallpaper renderer leaves a frozen frame on the desktop: bring the layer back.
@@ -224,6 +224,12 @@ function createWall(display, wallpaperId) {
     entry.ready = true;
     entry.state = evaluateState(display.id, lastForeground);
     sendConfig(entry);
+    entry.stopPowerWatch = desktop.watchDisplayPower(win, (on) => {
+      if (process.env.LUMINA_POWER_LOG) console.log('POWER display', on ? 'on' : 'off');
+      if (displayAsleep === !on) return;
+      displayAsleep = !on;
+      forceStateRefresh();
+    });
   });
   win.loadFile(PLAYER_HTML);
   return entry;
@@ -238,6 +244,7 @@ function destroyWall(displayId) {
   const entry = walls.get(displayId);
   if (!entry) return;
   walls.delete(displayId);
+  if (entry.stopPowerWatch) entry.stopPowerWatch();
   if (!entry.win.isDestroyed()) entry.win.destroy();
 }
 
@@ -297,6 +304,11 @@ function scheduleRebuild() {
 
 const LEVEL = { keep: 0, mute: 1, pause: 2 };
 let lastForeground = { kind: 'desktop' };
+// Nobody sees the wallpapers while the display is off or the session is locked: they pause until it
+// comes back (test runs keep playing, whatever the display does).
+let displayAsleep = false;
+let sessionLocked = false;
+const DEV_RUN = !!(process.env.LUMINA_SURVEY || process.env.LUMINA_SEQUENCE || process.env.LUMINA_SNAPSHOT);
 
 function displayOfRect(rect, displays) {
   const cx = rect.x + rect.width / 2;
@@ -320,6 +332,7 @@ function evaluateState(displayId, fg, displays = displaysInfo()) {
     }
   }
   if (powerMonitor.isOnBatteryPower()) level = Math.max(level, LEVEL[s.onBattery] || 0);
+  if ((displayAsleep || sessionLocked) && !DEV_RUN) level = Math.max(level, LEVEL.pause);
   // Dev: LUMINA_SURVEY_PLAY keeps wallpapers playing whatever is in front (performance checks).
   if (process.env.LUMINA_SURVEY_PLAY) level = 0;
   return { paused: s.paused || level >= 2, muted: s.muted || level >= 1, auto: level > 0 };
@@ -817,6 +830,8 @@ app.whenReady().then(() => {
   if (settings.get('replaceWindowsWallpaper')) scheduleWindowsSync(5000);
   powerMonitor.on('on-battery', forceStateRefresh);
   powerMonitor.on('on-ac', forceStateRefresh);
+  powerMonitor.on('lock-screen', () => { sessionLocked = true; forceStateRefresh(); });
+  powerMonitor.on('unlock-screen', () => { sessionLocked = false; forceStateRefresh(); });
 
   if (process.env.LUMINA_SNAPSHOT) devSnapshot(process.env.LUMINA_SNAPSHOT);
   if (process.env.LUMINA_SEQUENCE) devSequence(process.env.LUMINA_SEQUENCE);
@@ -1024,6 +1039,7 @@ async function devSequence(spec) {
   const t0 = Date.now();
   const log = (...a) => console.log('SEQ', ((Date.now() - t0) / 1000).toFixed(1), ...a);
   app.on('child-process-gone', (_e, d) => log('CHILD-GONE', d.type, d.reason, d.exitCode));
+  log('T0', t0);
   await wait(4000);
   for (const step of spec.split(',')) {
     const [id, secs] = step.split(':');
@@ -1047,6 +1063,16 @@ async function devSequence(spec) {
           vt: v ? +v.currentTime.toFixed(2) : null, vf: v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : null, ready: v ? v.readyState : null }; })()`).catch((err) => ({ err: err.message }));
       const d = prev ? { df: st.f != null && prev.f != null ? st.f - prev.f : null, dvt: st.vt != null && prev.vt != null ? +(st.vt - prev.vt).toFixed(2) : null, dvf: st.vf != null && prev.vf != null ? st.vf - prev.vf : null } : {};
       log('STATE', id, `t+${((Date.now() - ta) / 1000).toFixed(0)}`, JSON.stringify({ ...st, ...d }));
+      // Processes: type:pid:cpu% (of one core):working set MB:private MB ("wall" = this display's page).
+      const wpid = entry.win.webContents.getOSProcessId();
+      // LUMINA_SEQ_FRAMEJS: evaluated in the wallpaper's own frames (web wallpapers) every second.
+      if (process.env.LUMINA_SEQ_FRAMEJS) {
+        for (const fr of entry.win.webContents.mainFrame.framesInSubtree) {
+          if (fr === entry.win.webContents.mainFrame) continue;
+          try { log('FRAME', JSON.stringify(await fr.executeJavaScript(process.env.LUMINA_SEQ_FRAMEJS))); } catch (err) { log('FRAME error', err.message); }
+        }
+      }
+      log('PROC', app.getAppMetrics().map((m) => `${m.pid === wpid ? 'wall' : m.type === 'Utility' ? 'U-' + String(m.serviceName || m.name || '').replace(/[^A-Za-z]/g, '') : m.type}:${m.pid}:${m.cpu.percentCPUUsage.toFixed(1)}:${Math.round(m.memory.workingSetSize / 1024)}:${Math.round((m.memory.privateBytes || 0) / 1024)}`).join(' '));
       prev = st;
     }
   }

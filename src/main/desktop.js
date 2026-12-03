@@ -254,4 +254,41 @@ function setStaticWallpaper(file) {
   return !!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Buffer.from(String(file) + '\0', 'utf16le'), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
 }
 
-module.exports = { findDesktopHost, attach, position, metrics, hostAlive, refreshStaticWallpaper, foregroundInfo, hwndOf, cursorPos, pointerState, getStaticWallpaper, setStaticWallpaper };
+// ---------------------------------------------------------------- display power
+// Windows reports the console display's power state (off / on / dimmed) to a window registered for
+// GUID_CONSOLE_DISPLAY_STATE: once right away, then on every change, as WM_POWERBROADCAST with
+// PBT_POWERSETTINGCHANGE and a POWERBROADCAST_SETTING (GUID, DWORD length, DWORD state) in lParam.
+const kernel32 = koffi.load('kernel32.dll');
+const RegisterPowerSettingNotification = user32.func('intptr_t __stdcall RegisterPowerSettingNotification(intptr_t recipient, const uint8_t *guid, uint32_t flags)');
+const UnregisterPowerSettingNotification = user32.func('bool __stdcall UnregisterPowerSettingNotification(intptr_t handle)');
+const RtlMoveMemory = kernel32.func('void __stdcall RtlMoveMemory(_Out_ uint8_t *dst, intptr_t src, uintptr_t len)');
+const GUID_CONSOLE_DISPLAY_STATE = Buffer.from([0x56, 0x95, 0xe6, 0x6f, 0x4a, 0x70, 0xa0, 0x47, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47]);
+const WM_POWERBROADCAST = 0x0218;
+const PBT_POWERSETTINGCHANGE = 0x8013;
+const word = (b) => (b.length >= 8 ? b.readBigUInt64LE(0) : BigInt(b.readUInt32LE(0)));
+
+/**
+ * Calls onChange(on) with whether the console display is powered (a dimmed display counts as on): now,
+ * and whenever it changes. Returns a function that stops watching.
+ */
+function watchDisplayPower(win, onChange) {
+  win.hookWindowMessage(WM_POWERBROADCAST, (wParam, lParam) => {
+    try {
+      if (word(wParam) !== BigInt(PBT_POWERSETTINGCHANGE)) return;
+      const addr = word(lParam);
+      if (!addr) return;
+      const buf = Buffer.alloc(24);
+      RtlMoveMemory(buf, addr, 24);
+      if (!buf.subarray(0, 16).equals(GUID_CONSOLE_DISPLAY_STATE) || buf.readUInt32LE(16) < 4) return;
+      onChange(buf.readUInt32LE(20) !== 0);
+    } catch { /* not a setting we read */ }
+  });
+  let handle = 0;
+  try { handle = RegisterPowerSettingNotification(hwndOf(win), GUID_CONSOLE_DISPLAY_STATE, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */); } catch { handle = 0; }
+  return () => {
+    if (handle) { try { UnregisterPowerSettingNotification(handle); } catch { /* gone */ } handle = 0; }
+    try { if (!win.isDestroyed()) win.unhookWindowMessage(WM_POWERBROADCAST); } catch { /* gone */ }
+  };
+}
+
+module.exports = { findDesktopHost, attach, position, metrics, hostAlive, refreshStaticWallpaper, foregroundInfo, hwndOf, cursorPos, pointerState, getStaticWallpaper, setStaticWallpaper, watchDisplayPower };

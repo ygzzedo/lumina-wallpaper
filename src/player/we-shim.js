@@ -16,15 +16,44 @@
   let queue = new Map();
   let nextId = 1;
   let pending = 0;
-  let last = 0;
   const ctl = { fps: 30, paused: false, held: [], heldMedia: [] };
 
+  // Frame pacing for a capped rate: returns the frame's time budget (ms) when a frame is due, else 0.
+  // The refresh period comes from rAF timestamps (a low percentile of recent gaps, so late frames do not
+  // count). When a whole number of refreshes gives a rate at most 5% under the requested one, every n-th
+  // refresh is drawn and each frame stays on screen equally long: 30 fps at 87 Hz becomes 29 fps, three
+  // refreshes each, rather than 30 fps with three frames a second shown for two. Otherwise the frame
+  // clock advances by whole intervals, so the requested rate holds where the refresh is not close to a
+  // multiple of it (30 fps at 77 Hz).
+  function pace(st, now, interval) {
+    if (st.rafPrev != null) {
+      const d = now - st.rafPrev;
+      if (d > 2 && d < 100) {
+        const g = st.rafGaps || (st.rafGaps = []);
+        g.push(d);
+        if (g.length > 60) g.shift();
+        st.rafN = (st.rafN || 0) + 1;
+        if (g.length >= 15 && st.rafN % 15 === 0) { const o = g.slice().sort((a, b) => a - b); st.vsync = o[Math.floor(o.length * 0.25)]; }
+      }
+    }
+    st.rafPrev = now;
+    if (!interval) { st.last = now; return 16.7; }
+    const P = st.vsync || 0;
+    const n = P ? Math.max(1, Math.ceil(interval / P - 0.02)) : 0;
+    if (n && n * P <= interval * 1.05) {
+      if (now - st.last < n * P - P / 2) return 0;
+      st.last = now;
+      return n * P;
+    }
+    if (now - st.last < interval - 2) return 0;
+    st.last = now - st.last < interval * 2 ? st.last + interval : now;
+    return interval;
+  }
+  const clock = { last: 0 };
   function pump(ts) {
     pending = 0;
     if (ctl.paused) return;
-    const interval = ctl.fps > 0 ? 1000 / ctl.fps : 0;
-    if (interval && ts - last < interval - 2) { pending = nativeRaf(pump); return; }
-    last = interval && ts - last < interval * 2 ? last + interval : ts;
+    if (!pace(clock, ts, ctl.fps > 0 ? 1000 / ctl.fps : 0)) { pending = nativeRaf(pump); return; }
     const cbs = queue;
     queue = new Map();
     for (const cb of cbs.values()) {
@@ -34,6 +63,66 @@
   const schedule = () => { if (!pending && !ctl.paused && queue.size) pending = nativeRaf(pump); };
   window.requestAnimationFrame = function (cb) { const id = nextId++; queue.set(id, cb); schedule(); return id; };
   window.cancelAnimationFrame = function (id) { queue.delete(id); };
+
+  // ------------------------------------------------------------ identical rewrites
+  // Pages often rewrite an element's markup on every tick (audio visualizers 30 times a second, clocks)
+  // with what it already shows. The browser rebuilds those nodes and repaints them, and under a
+  // full-screen CSS or SVG filter each repaint runs the filter over the whole screen again. An innerHTML
+  // write of the string last written to the element, while its markup is unchanged since, would rebuild
+  // the same nodes: it is skipped. Always written: markup with state it does not describe (media, canvas,
+  // frames, images, form fields, editable, custom or animated elements, children that scripts listen to
+  // or observe), and every write on pages that watch the DOM with a MutationObserver.
+  (function () {
+    const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+    if (!html || !html.get || !html.set) return;
+    let watched = false;
+    const held = new WeakSet();
+    const addEv = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function () {
+      if (this && this.nodeType === 1) held.add(this);
+      return addEv.apply(this, arguments);
+    };
+    for (const O of [window.ResizeObserver, window.IntersectionObserver]) {
+      if (!O) continue;
+      const observe = O.prototype.observe;
+      O.prototype.observe = function (target) {
+        if (target && target.nodeType === 1) held.add(target);
+        return observe.apply(this, arguments);
+      };
+    }
+    if (window.MutationObserver) {
+      const observe = MutationObserver.prototype.observe;
+      MutationObserver.prototype.observe = function () { watched = true; return observe.apply(this, arguments); };
+    }
+    const stateful = /<(?:canvas|video|audio|iframe|frame|object|embed|input|textarea|select|img|picture|slot|marquee|animate|set|animateTransform|animateMotion|[a-z][a-z0-9]*-[\w.-]*)[\s/>]|contenteditable/i;
+    const quiet = (el) => {
+      if (el.getAnimations && el.getAnimations({ subtree: true }).some((a) => !a.effect || a.effect.target !== el)) return false;
+      const all = el.getElementsByTagName('*');
+      if (all.length > 512) return false;
+      for (const n of all) if (held.has(n)) return false;
+      return true;
+    };
+    // element -> [string last written, markup it produced (kept from its second write on, so strings
+    // that change on every write cost nothing)]
+    const last = new WeakMap();
+    Object.defineProperty(Element.prototype, 'innerHTML', {
+      configurable: true,
+      enumerable: html.enumerable,
+      get: html.get,
+      set(v) {
+        if (watched || typeof v !== 'string' || v.length > 16384 || stateful.test(v)) {
+          last.delete(this);
+          html.set.call(this, v);
+          return;
+        }
+        const prev = last.get(this);
+        const again = !!prev && prev[0] === v;
+        if (again && prev[1] !== null && html.get.call(this) === prev[1] && quiet(this)) return;
+        html.set.call(this, v);
+        last.set(this, [v, again ? html.get.call(this) : null]);
+      },
+    });
+  })();
 
   // ------------------------------------------------------------ WE API
   const audioListeners = [];
